@@ -23,6 +23,15 @@ tasks.withType<JavaCompile>().configureEach {
     options.release.set(21)
 }
 
+// -Dlumora.load=1000: LoadTest with that many connections; -Dlumora.seed=...: the same random choices as in an earlier run
+tasks.test {
+    for (name in listOf("lumora.load", "lumora.seed")) {
+        providers.systemProperty(name).orNull?.let { systemProperty(name, it) }
+    }
+    // the measurements are what a run with a chosen size is for
+    testLogging.showStandardStreams = providers.systemProperty("lumora.load").isPresent
+}
+
 tasks.jar {
     archiveFileName.set("lumora-social-server.jar")
     manifest {

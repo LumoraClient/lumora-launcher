@@ -1,0 +1,551 @@
+package dev.lumora.social.server;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import dev.lumora.social.Conv;
+import dev.lumora.social.Js;
+import dev.lumora.social.Rules;
+import dev.lumora.social.model.Profile;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.Random;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Requests with broken values of every kind, sent by players who have friends, groups and messages of their own, so that
+ * they get past the first check. Every one is answered without {@code server.internal}, two players who have nothing to do
+ * with it notice nothing, everything is still saved, and a restart finds the same state.
+ */
+@Timeout(180)
+class ProtocolFuzzTest {
+    /** The same requests every time; another number with -Dlumora.seed. */
+    private static final long SEED = Long.getLong("lumora.seed", 46);
+    private static final int PAIRS = 12;
+    /** Each attacker sends every request this often: more would only meet the limits. */
+    private static final int ROUNDS = 3;
+    /** Below the 64 KiB a frame may have. */
+    private static final int LONGEST = 60_000;
+
+    private static final List<String> REQUESTS = List.of(
+            "{'op':'presence','presence':{'state':'MULTIPLAYER','detail':'mc.example.net','version':'1.8.9'}}",
+            "{'op':'status.set','key':'spotify','text':'Song','scope':'all'}",
+            "{'op':'status.get','key':'spotify','uuids':['$mate','$victim']}",
+            "{'op':'cosmetics.set','loadout':[{'id':'halo','variant':'gold','offset':[0,1.5,0],'scale':120,'rot':[1,2,3],'color':'#ff8000',"
+                    + "'glow':true}],'scope':'all'}",
+            "{'op':'cosmetics.watch','uuids':['$mate','$victim']}",
+            "{'op':'lumora.who','uuids':['$mate','$victim']}",
+            "{'op':'emote.play','id':'wave','targets':['$mate','$victim']}",
+            "{'op':'emote.stop','targets':['$mate']}",
+            "{'op':'friend.request','name':'CuzImMax'}",
+            "{'op':'friend.accept','uuid':'$victim'}",
+            "{'op':'friend.decline','uuid':'$victim'}",
+            "{'op':'friend.remove','uuid':'$mate'}",
+            "{'op':'party.invite','uuid':'$mate'}",
+            "{'op':'party.accept','id':'$group'}",
+            "{'op':'party.decline','id':'$group'}",
+            "{'op':'party.leave'}",
+            "{'op':'party.kick','uuid':'$mate'}",
+            "{'op':'player.card','uuid':'$mate'}",
+            "{'op':'group.create','name':'Neu','description':'Text','icon':'flag','color':9133302}",
+            "{'op':'group.update','id':'$group','name':'Anders','description':'Text','icon':'flag','color':9133302}",
+            "{'op':'group.delete','id':'$group'}",
+            "{'op':'group.add','id':'$group','uuid':'$mate'}",
+            "{'op':'group.kick','id':'$group','uuid':'$mate'}",
+            "{'op':'group.leave','id':'$group'}",
+            "{'op':'group.role.save','id':'$group','role':{'id':'$role','name':'Rolle','icon':'star','color':5209343,'manage':true}}",
+            "{'op':'group.role.save','id':'$group','role':{'name':'Rolle','icon':'star','color':5209343,'manage':false}}",
+            "{'op':'group.role.delete','id':'$group','roleId':'$role'}",
+            "{'op':'group.member.role','id':'$group','uuid':'$mate','roleId':'$role'}",
+            "{'op':'conv.mute','conv':'$dm','muted':true}",
+            "{'op':'block','uuid':'$victim'}",
+            "{'op':'unblock','uuid':'$victim'}",
+            "{'op':'settings.set','requestPolicy':'nobody','presenceMode':'away','showBadge':false}",
+            "{'op':'msg.send','conv':'$dm','text':'Hallo','nonce':'$nonce'}",
+            "{'op':'msg.edit','conv':'$dm','id':$message,'text':'Anders'}",
+            "{'op':'msg.delete','conv':'$dm','id':$message}",
+            "{'op':'msg.search','q':'hallo','conv':'$dm'}",
+            "{'op':'msg.history','conv':'$dm','before':0,'limit':50}",
+            "{'op':'msg.read','conv':'$dm','id':$message}");
+
+    @TempDir
+    Path data;
+    private Main.Running server;
+    private final ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
+    private final Queue<WireClient> open = new ConcurrentLinkedQueue<>();
+    private final Queue<String> problems = new ConcurrentLinkedQueue<>();
+    /** How often the server said what, to see that the requests get somewhere. */
+    private final Map<String, Integer> answers = new ConcurrentHashMap<>();
+
+    private interface Storage {
+        Persistence open() throws IOException;
+    }
+
+    /** One of a pair of friends who send nonsense. */
+    private final class Attacker {
+        final Profile self;
+        final Random random;
+        final WireClient wire;
+        Attacker mate;
+        volatile String group = "none";
+        volatile String role = "none";
+        volatile long message;
+        int nonces;
+
+        Attacker(int n) throws IOException {
+            self = attacker(n);
+            random = new Random(SEED * 1000 + n);
+            wire = WireClient.login(server.port(), self, this::told);
+            open.add(wire);
+        }
+
+        private void told(JsonObject o) {
+            String op = Js.str(o, "op", "");
+            if (op.equals("msg") && self.uuid.equals(Js.str(Js.obj(o, "message"), "sender", ""))) {
+                message = Js.num(Js.obj(o, "message"), "id", 0);
+            } else if (op.equals("error") && Js.str(o, "code", "server.internal").equals("server.internal")) {
+                problems.add("server.internal for " + self + ": " + o);
+            }
+        }
+
+        String fill(String request, Stranger stranger) {
+            return request.replace('\'', '"').replace("$mate", mate.self.uuid).replace("$victim", stranger.uuid).replace("$group", group)
+                    .replace("$role", role).replace("$dm", Conv.dm(self.uuid, mate.self.uuid)).replace("$message", Long.toString(message))
+                    .replace("$nonce", "f" + ++nonces);
+        }
+
+        void attack(Stranger stranger) throws IOException {
+            List<String> order = new ArrayList<>(REQUESTS);
+            Collections.shuffle(order, random);
+            for (String r : order) {
+                JsonObject valid = Js.object(fill(r, stranger));
+                send(random.nextInt(8) == 0 ? valid : broken(valid, this, stranger));
+            }
+        }
+
+        /** Every request with a request id gets one answer; what comes after it shows that the others did no harm. */
+        void send(JsonObject o) throws IOException {
+            String op = Js.str(o, "op", "");
+            boolean strange = random.nextInt(20) == 0;
+            if (strange) {
+                o.add("rid", garbage(random, 0, List.of("-1")));
+                if (ascii(o).length() > LONGEST) {
+                    o.addProperty("rid", "-1");
+                }
+            }
+            String text = ascii(o);
+            try {
+                if (strange || op.equals("presence") || op.equals("msg.read")) {
+                    wire.send(text); // these say nothing back
+                    wire.sync();
+                    return;
+                }
+                long rid = wire.nextRid();
+                o.addProperty("rid", rid);
+                JsonObject r = WireClient.answer(wire.request(rid, ascii(o)), text);
+                String said = Js.str(r, "op", "").equals("ok") ? "ok" : Js.str(r, "code", "server.internal");
+                answers.merge(said, 1, Integer::sum);
+                if (said.equals("server.internal")) {
+                    problems.add(self + " got " + r + " for " + WireClient.cut(text));
+                }
+            } catch (IOException e) {
+                throw new IOException("after " + WireClient.cut(text) + ": " + e.getMessage(), e);
+            }
+        }
+    }
+
+    /** Somebody the attackers know of, but have nothing to do with. */
+    private record Stranger(String uuid, String group, String conv, long message) {
+    }
+
+    private static Profile attacker(int n) {
+        return new Profile(String.format("%032x", 0xf0000 + n), "Fuzz" + n);
+    }
+
+    @BeforeAll
+    static void quiet() {
+        Log.quiet = true;
+        System.out.println("ProtocolFuzzTest: seed " + SEED + " (-Dlumora.seed=...)");
+    }
+
+    @AfterEach
+    void stop() {
+        open.forEach(WireClient::close);
+        threads.shutdownNow();
+        if (server != null) {
+            server.close();
+        }
+    }
+
+    private void start(Storage storage) throws IOException {
+        // behind a proxy, so that the connections of the test count for different addresses
+        server = Main.start(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), storage.open(), null, true, true);
+    }
+
+    @Test
+    void brokenRequestsDoNoHarmWithPostgres() throws Exception {
+        try (TestPostgres postgres = new TestPostgres()) {
+            String url = postgres.create("lumora_fuzz");
+            try {
+                brokenRequestsDoNoHarm(() -> new PgStore(url, TestPostgres.USER, null));
+            } finally {
+                if (server != null) { // before the database goes
+                    server.close();
+                    server = null;
+                }
+            }
+        }
+    }
+
+    @Test
+    void brokenRequestsDoNoHarmWithFiles() throws Exception {
+        brokenRequestsDoNoHarm(() -> new FileStore(data));
+    }
+
+    private void brokenRequestsDoNoHarm(Storage storage) throws Exception {
+        start(storage);
+        Profile max = SocialServerTest.MAX;
+        Profile toby = SocialServerTest.TOBY;
+        String dm = Conv.dm(max.uuid, toby.uuid);
+        Queue<JsonObject> atToby = new ConcurrentLinkedQueue<>();
+        WireClient maxWire = login(max);
+        WireClient tobyWire = WireClient.login(server.port(), toby, atToby::add);
+        open.add(tobyWire);
+        maxWire.ok(Js.op("friend.request").put("name", toby.name));
+        tobyWire.ok(Js.op("friend.accept").put("uuid", max.uuid));
+        String group = Js.str(maxWire.ok(Js.op("group.create").put("name", "Fremde Gruppe").put("description", "").put("icon", "flag")
+                .put("color", 0x8B5CF6)), "id", "");
+        maxWire.ok(Js.op("group.add").put("id", group).put("uuid", toby.uuid));
+        maxWire.ok(Js.op("msg.send").put("conv", dm).put("text", "Vorher").put("nonce", "before"));
+        long message = message(atToby, "Vorher");
+        String friendsBefore = parts(max).get("friends");
+        String groupBefore = parts(max).get("groups");
+
+        attack(new Stranger(max.uuid, group, dm, message), maxWire);
+        System.out.println("ProtocolFuzzTest: answers " + new TreeMap<>(answers));
+        assertEquals(List.of(), problems.stream().limit(20).toList(), "seed " + SEED);
+        assertTrue(answers.getOrDefault("ok", 0) > 100 && answers.size() > 15, "the requests hardly got anywhere: " + answers);
+
+        // the two others: still connected, nothing of theirs changed, and what they do now is saved
+        assertFalse(maxWire.isClosed() || tobyWire.isClosed(), "somebody else lost the connection");
+        assertEquals(friendsBefore, parts(max).get("friends"));
+        assertEquals(groupBefore, parts(max).get("groups"));
+        maxWire.ok(Js.op("msg.send").put("conv", dm).put("text", "Nachher").put("nonce", "after"));
+        message(atToby, "Nachher");
+
+        // a restart finds what everybody saw before it
+        List<Profile> everybody = new ArrayList<>(List.of(max, toby));
+        for (int i = 0; i < 2 * PAIRS; i++) {
+            everybody.add(attacker(i));
+        }
+        Map<String, Map<String, String>> before = new TreeMap<>();
+        for (Profile p : everybody) {
+            before.put(p.name, parts(p));
+        }
+        open.forEach(WireClient::close);
+        open.clear();
+        server.close();
+        start(storage);
+        for (Profile p : everybody) {
+            assertEquals(before.get(p.name), parts(p), p.name + " after the restart, seed " + SEED);
+        }
+        Queue<JsonObject> pages = new ConcurrentLinkedQueue<>();
+        try (WireClient again = WireClient.login(server.port(), toby, pages::add)) {
+            again.ok(Js.op("msg.history").put("conv", dm).put("before", 0).put("limit", 50));
+            JsonObject page = pages.stream().filter(o -> "history".equals(Js.str(o, "op", ""))).findFirst().orElseThrow();
+            assertEquals(List.of("Vorher", "Nachher"), Js.list(page, "messages", m -> Js.str(m, "text", "")));
+        }
+    }
+
+    private void attack(Stranger stranger, WireClient witness) throws Exception {
+        List<Future<?>> pairs = new ArrayList<>();
+        for (int i = 0; i < PAIRS; i++) {
+            int n = i;
+            pairs.add(threads.submit(() -> {
+                Attacker a = new Attacker(2 * n);
+                Attacker b = new Attacker(2 * n + 1);
+                a.mate = b;
+                b.mate = a;
+                a.wire.ok(Js.op("friend.request").put("name", b.self.name));
+                b.wire.ok(Js.op("friend.accept").put("uuid", a.self.uuid));
+                a.group = Js.str(a.wire.ok(Js.op("group.create").put("name", "Gruppe " + n)), "id", "");
+                a.wire.ok(Js.op("group.add").put("id", a.group).put("uuid", b.self.uuid));
+                a.role = Js.str(a.wire.ok(Js.op("group.role.save").put("id", a.group)
+                        .put("role", Js.obj().put("name", "Rolle").json())), "id", "");
+                b.group = a.group;
+                b.role = a.role;
+                a.wire.ok(Js.object(a.fill(REQUESTS.stream().filter(r -> r.contains("msg.send")).findFirst().orElseThrow(), stranger)));
+                b.wire.ok(Js.op("msg.send").put("conv", Conv.group(b.group)).put("text", "Hallo Gruppe").put("nonce", "group"));
+                for (int r = 0; r < ROUNDS; r++) {
+                    a.attack(stranger);
+                    b.attack(stranger);
+                }
+                a.wire.close();
+                b.wire.close();
+                return null;
+            }));
+        }
+        for (Future<?> f : pairs) {
+            // somebody else is answered all the time
+            while (true) {
+                witness.sync();
+                try {
+                    f.get(200, TimeUnit.MILLISECONDS);
+                    break;
+                } catch (TimeoutException e) {
+                    // still at it
+                }
+            }
+        }
+    }
+
+    private WireClient login(Profile p) throws IOException {
+        WireClient c = WireClient.login(server.port(), p, o -> { });
+        open.add(c);
+        return c;
+    }
+
+    private static long message(Queue<JsonObject> told, String text) {
+        long[] id = new long[1];
+        SocialServerTest.await(() -> told.stream().anyMatch(o -> {
+            JsonObject m = Js.obj(o, "message");
+            id[0] = Js.num(m, "id", 0);
+            return "msg".equals(Js.str(o, "op", "")) && text.equals(Js.str(m, "text", ""));
+        }), text);
+        return id[0];
+    }
+
+    /** What the server stores about a player, as a new login shows it; lists in a fixed order. */
+    private Map<String, String> parts(Profile p) throws IOException {
+        Map<String, String> parts = new TreeMap<>();
+        try (WireClient c = WireClient.open(server.port(), o -> { })) {
+            JsonObject welcome = c.login(p, "launcher");
+            for (String part : List.of("friends", "requests", "groups", "conversations", "blocked")) {
+                List<String> items = new ArrayList<>();
+                for (JsonObject o : Js.list(welcome, part, x -> x)) {
+                    o.remove("presence"); // depends on who is connected
+                    o.remove("othersRead"); // hides what invisible players read, but only until a restart
+                    items.add(o.toString());
+                }
+                Collections.sort(items);
+                parts.put(part, String.join("\n", items));
+            }
+            parts.put("settings", String.valueOf(welcome.get("settings")));
+        }
+        return parts;
+    }
+
+    // ------------------------------------------------------------------ broken values
+
+    private record Slot(JsonObject in, String key) {
+    }
+
+    private static void slots(JsonElement e, List<Slot> into) {
+        if (e.isJsonObject()) {
+            for (Map.Entry<String, JsonElement> x : e.getAsJsonObject().entrySet()) {
+                into.add(new Slot(e.getAsJsonObject(), x.getKey()));
+                slots(x.getValue(), into);
+            }
+        } else if (e.isJsonArray()) {
+            e.getAsJsonArray().forEach(x -> slots(x, into));
+        }
+    }
+
+    /** The request with one to three fields missing or broken; the operation itself mostly stays. */
+    private static JsonObject broken(JsonObject valid, Attacker by, Stranger stranger) {
+        Random r = by.random;
+        List<String> ids = List.of(stranger.uuid, stranger.group, stranger.conv, Conv.group(stranger.group),
+                Long.toString(stranger.message), by.self.uuid, by.mate.self.uuid, by.group, by.role, Conv.group(by.group),
+                Conv.dm(by.self.uuid, stranger.uuid), "owner", "member");
+        JsonObject o = valid.deepCopy();
+        for (int i = 1 + r.nextInt(3); i > 0; i--) {
+            List<Slot> slots = new ArrayList<>();
+            slots(o, slots);
+            slots.removeIf(s -> s.key.equals("op") && r.nextInt(20) != 0);
+            if (slots.isEmpty()) {
+                break;
+            }
+            Slot s = slots.get(r.nextInt(slots.size()));
+            if (r.nextInt(6) == 0) {
+                s.in.remove(s.key);
+            } else {
+                s.in.add(s.key, garbage(r, 0, ids));
+            }
+        }
+        return ascii(o).length() > LONGEST ? valid : o;
+    }
+
+    private static JsonElement garbage(Random r, int depth, List<String> ids) {
+        return switch (r.nextInt(20)) {
+            case 0 -> JsonNull.INSTANCE;
+            case 1 -> new JsonPrimitive(r.nextBoolean());
+            case 2 -> new JsonPrimitive(List.of(0L, -1L, 1L, Long.MAX_VALUE, Long.MIN_VALUE, 1L << 31, 1L << 53).get(r.nextInt(7)));
+            case 3 -> new JsonPrimitive(new BigDecimal(r.nextBoolean() ? "1E+999999999" : "-1E-999999999"));
+            case 4 -> new JsonPrimitive(new BigInteger("9".repeat(1 + r.nextInt(400))));
+            case 5 -> new JsonPrimitive(List.of(0.5, -0.0, Double.NaN, Double.NEGATIVE_INFINITY, Double.MAX_VALUE).get(r.nextInt(5)));
+            case 6 -> new JsonPrimitive("");
+            case 7 -> new JsonPrimitive("\u0000\u0001\b\r\n\t\u001b[31m\u007f\u0085\u2028");
+            case 8 -> new JsonPrimitive("\ud800x\udc00\ud83d"); // halves of characters
+            case 9 -> new JsonPrimitive("\u202e\u200b\ufeff§kText§\ud83d\ude00\ue000\uffff");
+            case 10 -> new JsonPrimitive("x".repeat(20_000));
+            case 11 -> new JsonPrimitive("\ud83d\ude00 \n".repeat(1 + r.nextInt(600)));
+            case 12 -> nested(r.nextBoolean(), 150);
+            case 13 -> {
+                JsonArray a = new JsonArray();
+                for (int i = depth > 0 ? 3 : r.nextInt(300); i > 0; i--) {
+                    a.add(depth > 0 ? JsonNull.INSTANCE : r.nextInt(3) == 0 ? new JsonPrimitive(ids.get(r.nextInt(ids.size())))
+                            : small(garbage(r, 1, ids)));
+                }
+                yield a;
+            }
+            case 14 -> new JsonPrimitive(List.of("'; DROP TABLE users; --", "%s%n{0}{1}", "../../state", "dm:|", "g:", "invisible", "none")
+                    .get(r.nextInt(7)));
+            case 15 -> new JsonPrimitive(String.format("%016x%016X", r.nextLong(), r.nextLong()));
+            case 16 -> new JsonPrimitive("dm:" + ids.get(0) + ":" + ids.get(r.nextInt(ids.size())));
+            default -> new JsonPrimitive(ids.get(r.nextInt(ids.size()))); // of others or of the wrong kind
+        };
+    }
+
+    /** Keeps a list of values from growing beyond a frame. */
+    private static JsonElement small(JsonElement e) {
+        return e.toString().length() > 100 ? JsonNull.INSTANCE : e;
+    }
+
+    private static JsonElement nested(boolean arrays, int depth) {
+        JsonElement e = JsonNull.INSTANCE;
+        for (int i = 0; i < depth; i++) {
+            if (arrays) {
+                JsonArray a = new JsonArray();
+                a.add(e);
+                e = a;
+            } else {
+                JsonObject o = new JsonObject();
+                o.add("id", e);
+                e = o;
+            }
+        }
+        return e;
+    }
+
+    /** As JSON with escapes: halves of characters would not survive the way as UTF-8. */
+    private static String ascii(JsonObject o) {
+        String s = o.toString();
+        StringBuilder b = new StringBuilder(s.length() + 16);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x7F) {
+                b.append(c);
+            } else {
+                b.append(String.format("\\u%04x", (int) c));
+            }
+        }
+        return b.toString();
+    }
+
+    // ------------------------------------------------------------------ broken connections
+
+    /** What is no request at all ends the connection it came on, and only that one. */
+    @Test
+    void whatIsNoRequestEndsOnlyItsOwnConnection() throws Exception {
+        start(() -> new FileStore(data));
+        WireClient witness = login(SocialServerTest.MAX);
+        List<String> texts = List.of("", "null", "42", "[]", "\"op\"", "{", "{\"op\":", "{} {}", "}", "[".repeat(5000),
+                "{\"op\":".repeat(5000),
+                "{\"op\":\"presence\"".repeat(10));
+        for (int i = 0; i < texts.size(); i++) {
+            try (WireClient c = WireClient.login(server.port(), attacker(i), o -> { })) {
+                c.send(texts.get(i));
+                assertTrue(c.awaitClosed().startsWith("1007"), texts.get(i));
+            }
+            witness.sync();
+        }
+        int ff = 0xFF;
+        List<int[]> frames = List.of(
+                new int[]{0x81, 0x02, '{', '}'}, // not masked
+                new int[]{0xF1, 0x80, 0, 0, 0, 0}, // reserved bits
+                new int[]{0x82, 0x81, 0, 0, 0, 0, 1}, // not a text
+                new int[]{0x80, 0x80, 0, 0, 0, 0}, // the end of nothing
+                new int[]{0x81, 0x82, 0, 0, 0, 0, 0xC3, 0x28}, // not UTF-8
+                new int[]{0x81, 0xFF, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0}, // longer than allowed
+                new int[]{0x81, 0xFF, 0x7F, ff, ff, ff, ff, ff, ff, ff, 0, 0, 0, 0},
+                new int[]{0x81, 0xFF, ff, ff, ff, ff, ff, ff, ff, ff, 0, 0, 0, 0}); // negative as a signed number
+        for (int i = 0; i < frames.size(); i++) {
+            byte[] bytes = new byte[frames.get(i).length];
+            for (int k = 0; k < bytes.length; k++) {
+                bytes[k] = (byte) frames.get(i)[k];
+            }
+            try (WireClient c = WireClient.login(server.port(), attacker(100 + i), o -> { })) {
+                c.raw(bytes);
+                c.awaitClosed();
+            }
+            witness.sync();
+        }
+        assertFalse(witness.isClosed());
+    }
+
+    /** Before the login only the two messages of it count; a broken one is refused or ends the connection. */
+    @Test
+    void brokenLoginsAreRefused() throws Exception {
+        start(() -> new FileStore(data));
+        WireClient witness = login(SocialServerTest.MAX);
+        Random r = new Random(SEED);
+        List<String> ids = List.of(SocialServerTest.MAX.uuid, "launcher", "1", "CuzImMax");
+        for (int i = 0; i < 80; i++) {
+            JsonObject hello = Js.op("hello").put("v", Rules.PROTOCOL).put("profile", attacker(i).json()).put("client", "game")
+                    .put("version", "0.4.6").json();
+            List<Slot> slots = new ArrayList<>();
+            slots(hello, slots);
+            Slot s = slots.get(i % slots.size());
+            if (i < slots.size()) {
+                s.in.remove(s.key);
+            } else {
+                s.in.add(s.key, garbage(r, 0, ids));
+            }
+            String text = ascii(hello);
+            if (text.length() > LONGEST) {
+                continue;
+            }
+            try (WireClient c = WireClient.open(server.port(), o -> { })) {
+                c.send(text);
+                String op = Js.str(c.nextOfLogin(), "op", "");
+                assertTrue(Arrays.asList("challenge", "rejected", "closed").contains(op), op);
+                if (op.equals("challenge")) {
+                    // nothing else is possible before the proof
+                    c.send("{\"op\":\"msg.search\",\"q\":\"hallo\",\"rid\":1}");
+                }
+                assertTrue(c.awaitClosed().startsWith("1008"), () -> c.awaitClosed() + " for " + WireClient.cut(text));
+            }
+        }
+        witness.sync();
+        assertEquals(1, server.onlineUsers(), "nobody got in");
+    }
+}

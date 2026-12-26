@@ -1,0 +1,237 @@
+{
+  "source": [
+    "What clients of version 0.4.6 (commit 9d295f04) send and what they read of the answers, taken from",
+    "lumora-social/.../SocialClient.java with its model classes (game) and launcher-tauri/src-tauri/src/social/{client,model,mod}.rs",
+    "(launcher). These clients are out there: never adjust this file to the server, only the server to this file.",
+    "Both send the same fields for every request; the launcher sends no party, status, cosmetics, badge and message changes.",
+    "Requests that wait for an answer also carry a number 'rid'; in the steps those are the ones with 'answer' or 'refused'."
+  ],
+  "types": {
+    "Profile": {"uuid": "uuid", "name": "name", "rank": "?text"},
+    "Presence": {"state": "state", "detail": "text", "version": "text", "mode": "?text"},
+    "Friend": {"profile": "Profile", "presence": "Presence", "since": "int"},
+    "FriendRequest": {"profile": "Profile", "incoming": "bool", "at": "int"},
+    "Role": {"id": "roleId", "name": "text", "icon": "text", "color": "int", "manage": "bool"},
+    "Member": {"profile": "Profile", "role": "roleId", "joined": "int"},
+    "Group": {"id": "groupId", "name": "text", "description": "text", "icon": "text", "color": "int", "owner": "uuid",
+      "roles": "[Role]", "members": "[Member]", "created": "int"},
+    "Message": {"id": "int", "conv": "conv", "sender": "uuid", "text": "text", "at": "int", "edited": "?int", "deleted": "?bool"},
+    "Conversation": {"conv": "conv", "unread": "int", "lastRead": "int", "othersRead": "int", "last": "?Message", "muted": "bool"},
+    "Party": {"id": "text", "leader": "uuid", "members": "[Profile]", "invited": "[Profile]"},
+    "PartyInvite": {"id": "text", "from": "Profile", "size": "int", "at": "int"},
+    "Settings": {"requestPolicy": "text", "presenceMode": "text", "showBadge": "bool"},
+    "Cosmetic": {"id": "text", "variant": "?text", "offset": "?[number]", "scale": "?number", "opacity": "?number", "speed": "?number",
+      "rot": "?[number]", "color": "?text", "glow": "?bool"},
+    "Card": {"uuid": "uuid", "name": "?text", "lumora": "bool", "friend": "bool", "friendSince": "int", "request": "text",
+      "presence": "?Presence", "groups": "[text]", "sameParty": "bool", "partyInvite": "?text", "invited": "bool", "rank": "?text"}
+  },
+  "received": {
+    "challenge": {"serverId": "serverId", "dev": "bool"},
+    "welcome": {"self": "Profile", "friends": "[Friend]", "requests": "[FriendRequest]", "groups": "[Group]",
+      "conversations": "[Conversation]", "party": "?Party", "partyInvites": "[PartyInvite]", "settings": "Settings", "blocked": "[Profile]"},
+    "rejected": {"reason": "words"},
+    "self": {"self": "Profile"},
+    "friends": {"friends": "[Friend]"},
+    "requests": {"requests": "[FriendRequest]"},
+    "presence": {"uuid": "uuid", "presence": "Presence"},
+    "group": {"group": "Group"},
+    "group.removed": {"id": "groupId"},
+    "conv": {"info": "Conversation"},
+    "party": {"party": "?Party"},
+    "party.invites": {"invites": "[PartyInvite]"},
+    "cosmetics": {"uuid": "uuid", "loadout": "[Cosmetic]"},
+    "recognized": {"uuid": "uuid", "lumora": "bool", "rank": "?text"},
+    "emote": {"uuid": "uuid", "id": "text"},
+    "msg": {"message": "Message", "nonce": "?text"},
+    "msg.update": {"message": "Message"},
+    "settings": {"settings": "Settings", "blocked": "[Profile]"},
+    "history": {"conv": "conv", "messages": "[Message]", "complete": "bool"},
+    "notice": {"text": "words"},
+    "ok": {"rid": "int"},
+    "error": {"rid": "int", "message": "words"}
+  },
+  "answers": {
+    "status.get": {"statuses": "{text}"},
+    "cosmetics.watch": {"loadouts": "{[Cosmetic]}", "lumora": "[uuid]", "ranks": "{text}"},
+    "lumora.who": {"lumora": "[uuid]", "ranks": "{text}"},
+    "player.card": {"card": "Card"},
+    "group.create": {"id": "groupId"},
+    "msg.search": {"messages": "[Message]"}
+  },
+  "hello": {
+    "game": {"op": "hello", "v": 1, "profile": {"uuid": "${uuid}", "name": "${name}"}, "client": "game", "version": "0.4.6"},
+    "launcher": {"client": "launcher", "op": "hello", "profile": {"name": "${name}", "rank": "", "uuid": "${uuid}"}, "v": 1, "version": "0.4.6"}
+  },
+  "login": {"op": "login"},
+  "sends": [
+    "presence", "friend.request", "friend.accept", "friend.decline", "friend.remove", "block", "unblock", "settings.set",
+    "msg.send", "msg.edit", "msg.delete", "msg.search", "msg.history", "msg.read", "conv.mute",
+    "party.invite", "party.accept", "party.decline", "party.leave", "party.kick",
+    "status.set", "status.get", "cosmetics.set", "cosmetics.watch", "lumora.who", "emote.play", "emote.stop", "player.card",
+    "group.create", "group.update", "group.delete", "group.add", "group.kick", "group.leave",
+    "group.role.save", "group.role.delete", "group.member.role"
+  ],
+  "steps": [
+    {"login": "game", "as": "max", "answer": {"self": {"uuid": "$max", "name": "CuzImMax", "rank": "founder"}, "friends": [], "requests": [],
+      "groups": [], "conversations": [], "party": null, "partyInvites": [], "blocked": [],
+      "settings": {"requestPolicy": "everyone", "presenceMode": "online", "showBadge": true}}},
+    {"as": "max", "send": {"op": "presence", "presence": {"state": "MENU", "detail": "", "version": "26.1.2"}}},
+    {"login": "launcher", "as": "toby", "answer": {"self": {"uuid": "$toby", "name": "Toby"}}},
+    {"as": "toby", "send": {"op": "presence", "presence": {"state": "LAUNCHER", "detail": "", "version": ""}}},
+    {"login": "game", "as": "sarah", "answer": {"self": {"uuid": "$sarah", "name": "JustSarah"}}},
+    {"as": "sarah", "send": {"op": "presence", "presence": {"state": "SINGLEPLAYER", "detail": "", "version": "1.8.9"}}},
+
+    {"as": "sarah", "send": {"op": "friend.request", "name": "Nobody"}, "refused": true},
+    {"as": "max", "send": {"op": "friend.request", "name": "Toby"}, "answer": {}, "then": [
+      {"who": "toby", "op": "requests", "is": {"requests": [{"profile": {"uuid": "$max", "name": "CuzImMax"}, "incoming": true}]}},
+      {"who": "max", "op": "requests", "is": {"requests": [{"profile": {"uuid": "$toby"}, "incoming": false}]}}]},
+    {"as": "toby", "send": {"op": "friend.accept", "uuid": "$max"}, "answer": {}, "then": [
+      {"who": "max", "op": "friends", "is": {"friends": [{"profile": {"uuid": "$toby", "name": "Toby"}, "presence": {"state": "LAUNCHER"}}]}},
+      {"who": "toby", "op": "friends", "is": {"friends": [{"profile": {"uuid": "$max", "rank": "founder"},
+        "presence": {"state": "MENU", "version": "26.1.2"}}]}},
+      {"who": "max", "op": "requests", "is": {"requests": []}},
+      {"who": "toby", "op": "conv", "is": {"info": {"conv": "$dm", "unread": 0, "last": null, "muted": false}}}]},
+    {"as": "sarah", "send": {"op": "friend.request", "name": "CuzImMax"}, "answer": {}},
+    {"as": "max", "send": {"op": "friend.decline", "uuid": "$sarah"}, "answer": {}, "then": [
+      {"who": "sarah", "op": "requests", "is": {"requests": []}}]},
+    {"as": "sarah", "send": {"op": "friend.request", "name": "CuzImMax"}, "answer": {}},
+    {"as": "max", "send": {"op": "friend.accept", "uuid": "$sarah"}, "answer": {}, "then": [
+      {"who": "sarah", "op": "friends", "is": {"friends": [{"profile": {"uuid": "$max"}}]}}]},
+    {"as": "max", "send": {"op": "presence", "presence": {"state": "MULTIPLAYER", "detail": "mc.example.net", "version": "26.1.2"}}, "then": [
+      {"who": "toby", "op": "presence", "is": {"uuid": "$max", "presence": {"state": "MULTIPLAYER", "detail": "mc.example.net"}}}]},
+
+    {"as": "max", "send": {"op": "status.set", "key": "spotify", "text": "Song - Artist", "scope": "all"}},
+    {"as": "sarah", "send": {"op": "status.get", "key": "spotify", "uuids": ["$max", "$toby"]},
+      "answer": {"statuses": {"$max": "Song - Artist", "$toby": null}}},
+    {"as": "sarah", "send": {"op": "cosmetics.set", "loadout": [{"id": "halo"}], "scope": "all"}},
+    {"as": "max", "send": {"op": "cosmetics.watch", "uuids": ["$sarah", "$toby"]},
+      "answer": {"loadouts": {"$sarah": [{"id": "halo"}], "$toby": null}, "lumora": ["$sarah"]}},
+    {"as": "sarah", "send": {"op": "cosmetics.watch", "uuids": ["$max"]},
+      "answer": {"loadouts": {"$max": null}, "lumora": ["$max"], "ranks": {"$max": "founder"}}},
+    {"as": "max", "send": {"op": "cosmetics.set", "loadout": [{"id": "angel_wings", "variant": "gold", "offset": [0.0, 1.5, 0.0],
+      "scale": 120, "color": "#FF8000"}], "scope": "all"}, "then": [
+      {"who": "sarah", "op": "cosmetics", "is": {"uuid": "$max", "loadout": [{"id": "angel_wings", "variant": "gold", "offset": [1.5],
+        "scale": 120, "color": "#FF8000"}]}}]},
+    {"as": "sarah", "send": {"op": "lumora.who", "uuids": ["$max", "$toby"]}, "answer": {"lumora": ["$max"], "ranks": {"$max": "founder"}}},
+    {"as": "max", "send": {"op": "emote.play", "id": "wave", "targets": ["$sarah"]}, "then": [
+      {"who": "sarah", "op": "emote", "is": {"uuid": "$max", "id": "wave"}}]},
+    {"as": "max", "send": {"op": "emote.stop", "targets": ["$sarah"]}, "then": [
+      {"who": "sarah", "op": "emote", "is": {"uuid": "$max", "id": ""}}]},
+
+    {"as": "sarah", "send": {"op": "settings.set", "showBadge": false}, "answer": {}, "then": [
+      {"who": "sarah", "op": "settings", "is": {"settings": {"showBadge": false}, "blocked": []}},
+      {"who": "max", "op": "recognized", "is": {"uuid": "$sarah", "lumora": false}}]},
+    {"as": "sarah", "send": {"op": "settings.set", "showBadge": true}, "answer": {}, "then": [
+      {"who": "max", "op": "recognized", "is": {"uuid": "$sarah", "lumora": true}}]},
+    {"as": "toby", "send": {"op": "settings.set", "requestPolicy": "friends_of_friends"}, "answer": {}, "then": [
+      {"who": "toby", "op": "settings", "is": {"settings": {"requestPolicy": "friends_of_friends"}}}]},
+    {"as": "toby", "send": {"op": "settings.set", "presenceMode": "busy"}, "answer": {}, "then": [
+      {"who": "max", "op": "presence", "is": {"uuid": "$toby", "presence": {"state": "LAUNCHER", "mode": "busy"}}}]},
+    {"as": "toby", "send": {"op": "settings.set", "presenceMode": "online"}, "answer": {}, "then": [
+      {"who": "max", "op": "presence", "is": {"uuid": "$toby", "presence": {"state": "LAUNCHER"}}}]},
+
+    {"as": "toby", "send": {"op": "player.card", "uuid": "$max"}, "answer": {"card": {"uuid": "$max", "name": "CuzImMax", "lumora": true,
+      "friend": true, "request": "", "presence": {"state": "MULTIPLAYER"}, "groups": [], "sameParty": false, "invited": false, "rank": "founder"}}},
+    {"as": "toby", "send": {"op": "player.card", "uuid": "$sarah"}, "answer": {"card": {"uuid": "$sarah", "friend": false, "friendSince": 0,
+      "presence": null}}},
+    {"as": "sarah", "send": {"op": "party.invite", "uuid": "$max"}, "answer": {}, "then": [
+      {"who": "max", "op": "party.invites", "is": {"invites": [{"from": {"uuid": "$sarah", "name": "JustSarah"}, "size": 1}]},
+        "save": {"party": "invites.0.id"}},
+      {"who": "sarah", "op": "party", "is": {"party": {"id": "$party", "leader": "$sarah", "members": [{"uuid": "$sarah"}],
+        "invited": [{"uuid": "$max"}]}}}]},
+    {"as": "max", "send": {"op": "player.card", "uuid": "$sarah"}, "answer": {"card": {"friend": true, "partyInvite": "$party"}}},
+    {"login": "launcher", "as": "max", "peer": "max2", "answer": {"partyInvites": [{"id": "$party", "from": {"uuid": "$sarah"}}]}},
+    {"login": "launcher", "as": "sarah", "peer": "sarah2", "answer": {"party": {"id": "$party", "leader": "$sarah"}}},
+    {"as": "max", "send": {"op": "party.accept", "id": "$party"}, "answer": {}, "then": [
+      {"who": "sarah", "op": "party", "is": {"party": {"members": [{"uuid": "$max"}], "invited": []}}},
+      {"who": "max", "op": "party.invites", "is": {"invites": []}}]},
+    {"as": "sarah", "send": {"op": "party.kick", "uuid": "$max"}, "answer": {}, "then": [
+      {"who": "max", "op": "party", "is": {"party": null}},
+      {"who": "sarah", "op": "party", "is": {"party": null}}]},
+    {"as": "sarah", "send": {"op": "party.invite", "uuid": "$max"}, "answer": {}, "then": [
+      {"who": "max", "op": "party.invites", "is": {"invites": [{"size": 1}]}, "save": {"party": "invites.0.id"}}]},
+    {"as": "max", "send": {"op": "party.decline", "id": "$party"}, "answer": {}, "then": [
+      {"who": "sarah", "op": "party", "is": {"party": null}}]},
+    {"as": "sarah", "send": {"op": "party.invite", "uuid": "$max"}, "answer": {}, "then": [
+      {"who": "max", "op": "party.invites", "is": {"invites": [{"size": 1}]}, "save": {"party": "invites.0.id"}}]},
+    {"as": "max", "send": {"op": "party.accept", "id": "$party"}, "answer": {}},
+    {"as": "max", "send": {"op": "party.leave"}, "answer": {}, "then": [
+      {"who": "max", "op": "party", "is": {"party": null}}]},
+
+    {"as": "max", "send": {"op": "group.create", "name": "BedWars Squad", "description": "Unsere Truppe", "icon": "flag", "color": 9133302},
+      "answer": {}, "save": {"group": "id"}, "then": [
+      {"who": "max", "op": "group", "is": {"group": {"id": "$group", "name": "BedWars Squad", "description": "Unsere Truppe", "icon": "flag",
+        "color": 9133302, "owner": "$max", "roles": [{"id": "owner", "manage": true}, {"id": "member", "manage": false}],
+        "members": [{"profile": {"uuid": "$max"}, "role": "owner"}]}}},
+      {"who": "max", "op": "conv", "is": {"info": {"conv": "g:${group}"}}}]},
+    {"as": "max", "send": {"op": "group.add", "id": "$group", "uuid": "$toby"}, "answer": {}, "then": [
+      {"who": "toby", "op": "group", "is": {"group": {"id": "$group", "members": [{"profile": {"uuid": "$toby"}, "role": "member"}]}}},
+      {"who": "toby", "op": "conv", "is": {"info": {"conv": "g:${group}"}}},
+      {"who": "toby", "op": "notice", "is": {}}]},
+    {"as": "max", "send": {"op": "group.add", "id": "$group", "uuid": "$sarah"}, "answer": {}},
+    {"as": "max", "send": {"op": "group.role.save", "id": "$group", "role": {"name": "Strateg", "icon": "shield", "color": 9133302, "manage": true}},
+      "answer": {}, "then": [
+      {"who": "toby", "op": "group", "is": {"group": {"roles": [{"name": "Strateg", "icon": "shield", "color": 9133302, "manage": true}]}},
+        "save": {"role": "group.roles.2.id"}}]},
+    {"as": "max", "send": {"op": "group.role.save", "id": "$group", "role": {"name": "Planer", "icon": "star", "color": 5209343, "manage": false,
+      "id": "$role"}}, "answer": {}, "then": [
+      {"who": "sarah", "op": "group", "is": {"group": {"roles": [{"id": "$role", "name": "Planer", "manage": false}]}}}]},
+    {"as": "max", "send": {"op": "group.member.role", "id": "$group", "uuid": "$sarah", "roleId": "$role"}, "answer": {}, "then": [
+      {"who": "toby", "op": "group", "is": {"group": {"members": [{"profile": {"uuid": "$sarah"}, "role": "$role"}]}}}]},
+    {"as": "max", "send": {"op": "group.update", "id": "$group", "name": "BedWars Squad", "description": "Hier planen wir", "icon": "flag",
+      "color": 9133302}, "answer": {}, "then": [
+      {"who": "toby", "op": "group", "is": {"group": {"description": "Hier planen wir"}}}]},
+    {"as": "toby", "send": {"op": "group.update", "id": "$group", "name": "Meins", "description": "", "icon": "flag", "color": 9133302},
+      "refused": true},
+
+    {"as": "toby", "send": {"op": "msg.send", "conv": "g:${group}", "text": "Moin zusammen", "nonce": "00f1e2d3c4b5a697"}, "answer": {}, "then": [
+      {"who": "max", "op": "msg", "is": {"message": {"conv": "g:${group}", "sender": "$toby", "text": "Moin zusammen"}, "nonce": null}}]},
+    {"as": "max", "send": {"op": "msg.send", "conv": "$dm", "text": "Wir treffen uns um acht", "nonce": "a1b2c3d4e5f60718"}, "answer": {}, "then": [
+      {"who": "toby", "op": "msg", "is": {"message": {"conv": "$dm", "sender": "$max", "text": "Wir treffen uns um acht"}},
+        "save": {"message": "message.id"}},
+      {"who": "max", "op": "msg", "is": {"message": {"id": "$message"}, "nonce": "a1b2c3d4e5f60718"}},
+      {"who": "toby", "op": "conv", "is": {"info": {"conv": "$dm", "unread": 1, "last": {"id": "$message"}}}}]},
+    {"as": "max", "send": {"op": "msg.send", "conv": "$dm", "text": "Wir treffen uns um acht", "nonce": "a1b2c3d4e5f60718"}, "answer": {}, "then": [
+      {"who": "max", "op": "msg", "is": {"message": {"id": "$message"}, "nonce": "a1b2c3d4e5f60718"}}]},
+    {"as": "toby", "send": {"op": "msg.history", "conv": "$dm", "before": 0, "limit": 50}, "then": [
+      {"who": "toby", "op": "history", "is": {"conv": "$dm", "complete": true, "messages": [{"id": "$message"}]}}]},
+    {"as": "toby", "send": {"op": "msg.read", "conv": "$dm", "id": "$message"}, "then": [
+      {"who": "max", "op": "conv", "is": {"info": {"conv": "$dm", "othersRead": "$message"}}},
+      {"who": "toby", "op": "conv", "is": {"info": {"conv": "$dm", "unread": 0, "lastRead": "$message"}}}]},
+    {"as": "max", "send": {"op": "msg.edit", "conv": "$dm", "id": "$message", "text": "Wir treffen uns um neun"}, "answer": {}, "then": [
+      {"who": "toby", "op": "msg.update", "is": {"message": {"id": "$message", "text": "Wir treffen uns um neun"}},
+        "save": {"edited": "message.edited"}}]},
+    {"as": "max", "send": {"op": "msg.search", "q": "um neun"}, "answer": {"messages": [{"id": "$message"}]}},
+    {"as": "max", "send": {"op": "msg.search", "q": "um neun", "conv": "$dm"}, "answer": {"messages": [{"id": "$message", "edited": "$edited"}]}},
+    {"as": "toby", "send": {"op": "conv.mute", "conv": "$dm", "muted": true}, "answer": {}, "then": [
+      {"who": "toby", "op": "conv", "is": {"info": {"conv": "$dm", "muted": true}}}]},
+
+    {"as": "sarah", "send": {"op": "friend.request", "name": "Toby"}, "answer": {}},
+    {"login": "launcher", "as": "toby", "peer": "toby2", "answer": {
+      "friends": [{"profile": {"uuid": "$max", "rank": "founder"}, "presence": {"state": "MULTIPLAYER"}}],
+      "requests": [{"profile": {"uuid": "$sarah"}, "incoming": true}],
+      "groups": [{"id": "$group", "members": [{"profile": {"uuid": "$max", "rank": "founder"}}]}],
+      "conversations": [{"conv": "$dm", "muted": true, "lastRead": "$message", "last": {"id": "$message", "text": "Wir treffen uns um neun"}},
+        {"conv": "g:${group}", "last": {"text": "Moin zusammen"}}],
+      "settings": {"requestPolicy": "friends_of_friends"}}},
+    {"as": "max", "send": {"op": "msg.delete", "conv": "$dm", "id": "$message"}, "answer": {}, "then": [
+      {"who": "toby", "op": "msg.update", "is": {"message": {"id": "$message", "text": "", "deleted": true}}}]},
+    {"as": "sarah", "send": {"op": "block", "uuid": "$toby"}, "answer": {}, "then": [
+      {"who": "sarah", "op": "settings", "is": {"blocked": [{"uuid": "$toby", "name": "Toby"}]}},
+      {"who": "toby", "op": "requests", "is": {"requests": []}}]},
+    {"login": "game", "as": "sarah", "peer": "sarah3", "answer": {"blocked": [{"uuid": "$toby"}]}},
+    {"as": "sarah", "send": {"op": "unblock", "uuid": "$toby"}, "answer": {}, "then": [
+      {"who": "sarah", "op": "settings", "is": {"blocked": []}}]},
+    {"as": "max", "send": {"op": "friend.remove", "uuid": "$sarah"}, "answer": {}, "then": [
+      {"who": "sarah", "op": "friends", "is": {"friends": []}}]},
+
+    {"as": "max", "send": {"op": "group.kick", "id": "$group", "uuid": "$sarah"}, "answer": {}, "then": [
+      {"who": "sarah", "op": "group.removed", "is": {"id": "$group"}},
+      {"who": "sarah", "op": "notice", "is": {}}]},
+    {"as": "max", "send": {"op": "group.role.delete", "id": "$group", "roleId": "$role"}, "answer": {}},
+    {"as": "toby", "send": {"op": "group.leave", "id": "$group"}, "answer": {}, "then": [
+      {"who": "toby", "op": "group.removed", "is": {"id": "$group"}}]},
+    {"as": "max", "send": {"op": "group.delete", "id": "$group"}, "answer": {}, "then": [
+      {"who": "max", "op": "group.removed", "is": {"id": "$group"}}]}
+  ]
+}

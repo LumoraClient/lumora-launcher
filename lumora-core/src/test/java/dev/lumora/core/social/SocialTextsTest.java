@@ -80,7 +80,7 @@ class SocialTextsTest {
             texts.keySet().stream().filter(k -> k.startsWith("lumora.social."))
                     .forEach(k -> assertTrue(used.contains(k), file + " has the unused " + k));
             // the German of the game and the plain text the server sends along are the same
-            server.forEach((code, text) -> assertEquals(text.replaceAll("\\{\\d}", "%s"),
+            server.forEach((code, text) -> assertEquals(text.replaceAll("\\{\\d(?::time)?}", "%s"),
                     PLACEHOLDER.matcher(german.get("lumora.social.server." + code)).replaceAll("%s"), code));
         }
     }
@@ -96,6 +96,9 @@ class SocialTextsTest {
         assertEquals("100 % is already your friend.", texts.text(new SocialText("friend.already", List.of("100 %"), "")));
         assertEquals(" is already your friend.", texts.text(new SocialText("friend.already", List.of(), "x")), "a missing value");
         assertEquals("Not sent", texts.text(new SocialText("client.not_sent", List.of(), "client.not_sent")));
+        String until = texts.text(new SocialText("account.muted_until", List.of("1798300000000"), ""));
+        assertTrue(until.startsWith("You are muted until Dec ") && until.contains("2026"), until);
+        assertEquals("You are muted until soon.", texts.text(new SocialText("account.muted_until", List.of("soon"), "")));
     }
 
     @Test

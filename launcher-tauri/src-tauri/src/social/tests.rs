@@ -502,8 +502,9 @@ fn every_code_of_the_server_has_a_text() {
         let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         serde_json::from_str(&raw).unwrap()
     };
-    let placeholder = regex::Regex::new(r"\{\d+\}").unwrap();
-    let placeholders = |s: &str| -> BTreeSet<String> { placeholder.find_iter(s).map(|m| m.as_str().to_string()).collect() };
+    // {0:time}: the server writes the time out itself, the launcher in te()
+    let placeholder = regex::Regex::new(r"\{(\d+)(?::time)?\}").unwrap();
+    let placeholders = |s: &str| -> BTreeSet<String> { placeholder.captures_iter(s).map(|c| c[1].to_string()).collect() };
     let codes = read("../../lumora-social-server/src/main/resources/lang/de_de.json");
     assert!(!codes.is_empty());
     for lang in ["de_de", "en_us"] {

@@ -4,9 +4,15 @@ import dev.lumora.api.i18n.Translations;
 import dev.lumora.social.SocialClient;
 import dev.lumora.social.SocialText;
 
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.FormatStyle;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -23,6 +29,8 @@ public final class SocialTexts {
     private static final int ARGS = 8;
     /** Finished texts with an argument (player names, numbers) kept per key. */
     private static final int KEPT = 256;
+    /** Codes whose first argument is a time in epoch milliseconds. */
+    private static final Set<String> TIMES = Set.of("account.muted_until");
 
     private final Translations translations;
     private final Map<String, String> plain = new ConcurrentHashMap<>();
@@ -49,10 +57,23 @@ public final class SocialTexts {
                 for (int i = 0; i < ARGS; i++) {
                     args[i] = i < given.size() ? given.get(i) : "";
                 }
+                if (TIMES.contains(t.code) && !given.isEmpty()) {
+                    args[0] = time(given.get(0));
+                }
                 return translations.translate(key, args);
             }
         }
         return t.fallback;
+    }
+
+    /** Date and time where the player is; what is no time stays as it is. */
+    private String time(String millis) {
+        try {
+            return DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT).withLocale(dates()).withZone(ZoneId.systemDefault())
+                    .format(Instant.ofEpochMilli(Long.parseLong(millis)));
+        } catch (NumberFormatException | DateTimeException e) {
+            return millis;
+        }
     }
 
     /** Why a call of the {@link SocialClient} failed, or "" if there is nothing to tell (e.g. a timeout). */

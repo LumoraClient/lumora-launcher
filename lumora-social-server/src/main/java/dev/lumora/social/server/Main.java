@@ -162,7 +162,7 @@ public final class Main {
         Log.info("Lumora Social server listening on " + bind + ":" + r.port() + (tls != null ? " (TLS)" : " (no TLS)")
                 + ", data: " + where);
         ReleaseService releases = releasesPort == 0 ? null : releases(releasesPort, data, dev);
-        // releases.social(r.hub()); // REST agent
+        releases.social(r.hub());
         CountDownLatch stop = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             Log.info("Stopping");

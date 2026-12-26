@@ -13,6 +13,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -38,8 +39,8 @@ final class ConversationService {
         this.hub = hub;
         this.state = hub.state;
         hub.on("conv.mute", LimitService.Limit.RATE_CHANGES, this::mute);
-        hub.on("msg.send", null, this::sendMessage); // counts what is new, not what is repeated
-        hub.on("msg.edit", LimitService.Limit.RATE_MESSAGE_CHANGES, this::edit);
+        hub.on("msg.send", null, this::sendMessage); // counts what is new and checks a mute itself, a repeated one is stored already
+        hub.onUnlessMuted("msg.edit", LimitService.Limit.RATE_MESSAGE_CHANGES, this::edit);
         hub.on("msg.delete", LimitService.Limit.RATE_MESSAGE_CHANGES, this::deleteMessage);
         hub.on("msg.search", LimitService.Limit.RATE_SEARCH, this::search);
         hub.on("msg.history", LimitService.Limit.RATE_HISTORY, this::history);
@@ -114,6 +115,7 @@ final class ConversationService {
             }, () -> c.conn.send(Hub.error(rid, new Hub.Refusal("server.internal"))));
             return Hub.ANSWERED;
         }
+        hub.accounts.checkMuted(me);
         hub.limits.take(me, LimitService.Limit.RATE_MESSAGES);
         String text = textArg(r.body());
         ChatMessage m = new ChatMessage(state.nextMessageId++, conv, me, text, System.currentTimeMillis());
@@ -163,11 +165,17 @@ final class ConversationService {
         if (text.isEmpty()) {
             throw new Hub.Refusal("msg.empty");
         }
+        if (text.codePointCount(0, text.length()) > hub.limits.get(LimitService.Limit.MESSAGE_LENGTH)) {
+            throw new Hub.Refusal("msg.too_long", hub.limits.text(LimitService.Limit.MESSAGE_LENGTH)); // never cut unnoticed
+        }
         return text;
     }
 
     /** A stored message to everybody in the conversation. */
     private void deliver(ChatMessage m, String nonce) {
+        if (!state.users.containsKey(m.sender)) {
+            return; // the account was deleted meanwhile
+        }
         String withNonce = Js.op("msg").put("message", m.json()).put("nonce", nonce.isEmpty() ? null : nonce).toString();
         String plain = Js.op("msg").put("message", m.json()).toString();
         for (String p : participants(m.conv)) {
@@ -219,6 +227,9 @@ final class ConversationService {
         }
         hub.changed();
         Runnable then = () -> {
+            if (!state.users.containsKey(m.sender)) {
+                return; // the account was deleted meanwhile
+            }
             String msg = Js.op("msg.update").put("message", m.json()).toString();
             for (String p : participants(conv)) {
                 if (m.at >= readableSince(p, conv)) {
@@ -346,6 +357,39 @@ final class ConversationService {
             Log.warn("Deleting a conversation failed: " + e);
         }
         hub.changed();
+    }
+
+    /**
+     * An account is deleted: its direct conversations end, and what it wrote in groups goes too. The clients of the others
+     * hear of the new state; texts they already show stay there until they connect again.
+     */
+    void forgetAccount(String uuid) {
+        Set<String> direct = new HashSet<>();
+        for (Set<String> convs : List.of(state.messages.keySet(), state.reads.getOrDefault(uuid, Map.of()).keySet(),
+                state.muted.getOrDefault(uuid, Set.of()))) {
+            convs.stream().filter(conv -> Conv.involves(conv, uuid)).forEach(direct::add);
+        }
+        for (String other : state.users.keySet()) {
+            String conv = other.equals(uuid) ? "" : Conv.dm(uuid, other);
+            if (state.reads.getOrDefault(other, Map.of()).containsKey(conv) || state.muted.getOrDefault(other, Set.of()).contains(conv)) {
+                direct.add(conv);
+            }
+        }
+        for (String conv : direct) {
+            delete(conv);
+            send(Conv.other(conv, uuid), conv);
+        }
+        for (Map.Entry<String, ArrayDeque<ChatMessage>> e : List.copyOf(state.messages.entrySet())) {
+            if (e.getValue().removeIf(m -> m.sender.equals(uuid))) {
+                if (e.getValue().isEmpty()) {
+                    state.messages.remove(e.getKey());
+                }
+                for (String p : participants(e.getKey())) {
+                    send(p, e.getKey());
+                }
+            }
+        }
+        shownReads.remove(uuid);
     }
 
     // ------------------------------------------------------------------ views

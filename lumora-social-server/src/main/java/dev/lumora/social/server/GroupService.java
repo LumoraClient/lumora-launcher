@@ -23,16 +23,16 @@ final class GroupService {
         this.hub = hub;
         this.state = hub.state;
         LimitService.Limit rate = LimitService.Limit.RATE_GROUP_CHANGES;
-        hub.on("group.create", LimitService.Limit.RATE_GROUPS, this::create);
-        hub.on("group.update", rate, this::update);
+        hub.onUnlessMuted("group.create", LimitService.Limit.RATE_GROUPS, this::create);
+        hub.onUnlessMuted("group.update", rate, this::update);
         hub.on("group.delete", rate, this::delete);
-        hub.on("group.add", rate, this::add);
+        hub.onUnlessMuted("group.add", rate, this::add);
         hub.on("group.kick", rate, this::kick);
         hub.on("group.leave", rate, r -> {
             removeMember(groupArg(r), r.me());
             return null;
         });
-        hub.on("group.role.save", rate, this::saveRole);
+        hub.onUnlessMuted("group.role.save", rate, this::saveRole);
         hub.on("group.role.delete", rate, this::deleteRole);
         hub.on("group.member.role", rate, this::memberRole);
     }
@@ -71,13 +71,13 @@ final class GroupService {
         if (of(me).size() >= hub.limits.get(LimitService.Limit.GROUPS)) {
             throw new Hub.Refusal("group.too_many", hub.limits.text(LimitService.Limit.GROUPS));
         }
-        String name = Rules.clean(Js.str(o, "name", ""), Rules.GROUP_NAME_MAX, false);
+        String name = Rules.clean(Js.str(o, "name", ""), hub.limits.size(LimitService.Limit.GROUP_NAME), false);
         if (name.isEmpty()) {
             throw new Hub.Refusal("group.name_missing");
         }
         State.GroupRec g = new State.GroupRec(Hub.randomId(12));
         g.name = name;
-        g.description = Rules.clean(Js.str(o, "description", ""), Rules.GROUP_DESCRIPTION_MAX, true);
+        g.description = Rules.clean(Js.str(o, "description", ""), hub.limits.size(LimitService.Limit.GROUP_DESCRIPTION), true);
         g.icon = Rules.icon(Js.str(o, "icon", "circle"));
         g.color = Rules.color(Js.num(o, "color", 0));
         g.owner = me;
@@ -99,11 +99,11 @@ final class GroupService {
         if (!manages(g, r.me())) {
             throw new Hub.Refusal("group.manage_edit");
         }
-        String name = Rules.clean(Js.str(o, "name", g.name), Rules.GROUP_NAME_MAX, false);
+        String name = Rules.clean(Js.str(o, "name", g.name), hub.limits.size(LimitService.Limit.GROUP_NAME), false);
         if (!name.isEmpty()) {
             g.name = name;
         }
-        g.description = Rules.clean(Js.str(o, "description", g.description), Rules.GROUP_DESCRIPTION_MAX, true);
+        g.description = Rules.clean(Js.str(o, "description", g.description), hub.limits.size(LimitService.Limit.GROUP_DESCRIPTION), true);
         g.icon = Rules.icon(Js.str(o, "icon", g.icon));
         g.color = Rules.color(Js.num(o, "color", g.color));
         changed(g);

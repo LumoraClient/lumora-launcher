@@ -24,7 +24,7 @@ final class FriendService {
     FriendService(Hub hub) {
         this.hub = hub;
         this.state = hub.state;
-        hub.on("friend.request", LimitService.Limit.RATE_FRIEND_REQUESTS, this::request);
+        hub.onUnlessMuted("friend.request", LimitService.Limit.RATE_FRIEND_REQUESTS, this::request);
         hub.on("friend.accept", LimitService.Limit.RATE_CHANGES, this::accept);
         hub.on("friend.decline", LimitService.Limit.RATE_CHANGES, this::decline);
         hub.on("friend.remove", LimitService.Limit.RATE_CHANGES, this::remove);
@@ -196,6 +196,26 @@ final class FriendService {
         card.put("blocked", state.blocks.getOrDefault(me, Map.of()).containsKey(other));
         hub.parties.card(me, other, card);
         return r.ok().put("card", card.json());
+    }
+
+    /** An account is deleted: to its friends it looks as if it had removed them. */
+    void forgetAccount(String uuid) {
+        for (String f : List.copyOf(of(uuid))) {
+            state.unfriend(uuid, f);
+            sendFriends(f);
+        }
+        for (String other : requestPeers(uuid)) {
+            dropRequests(uuid, other);
+            sendRequests(other);
+        }
+        for (String other : List.copyOf(state.blocks.getOrDefault(uuid, Map.of()).keySet())) {
+            state.unblock(uuid, other);
+        }
+        for (String other : List.copyOf(state.blocks.keySet())) {
+            if (state.unblock(other, uuid)) {
+                hub.accounts.sendSettings(other);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ views

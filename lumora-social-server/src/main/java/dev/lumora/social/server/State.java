@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -262,6 +263,18 @@ final class State {
         with.addAll(muted.keySet());
         for (String uuid : with) {
             leave(uuid, conv);
+        }
+    }
+
+    /** An account is gone; nothing refers to it any more ({@link DeletionService}). */
+    void remove(String uuid) {
+        for (Map<String, ?> m : List.of(users, friends, requests, blocks, settings, reads, muted, nonces)) {
+            m.remove(uuid);
+        }
+        for (Part p : Part.values()) {
+            if (p != Part.GROUP) {
+                touch(p, uuid);
+            }
         }
     }
 

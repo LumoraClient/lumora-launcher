@@ -208,7 +208,7 @@ class HubTest {
             }
         }
         // operations of the protocol and the keys of the limits are no texts
-        String source = all.toString().replaceAll("(?:\\.on|\\bop|\\b[A-Z_]+)\\(\"[a-z_.]+\"", "(");
+        String source = all.toString().replaceAll("(?:\\.on\\w*|\\bop|\\b[A-Z_]+)\\(\"[a-z_.]+\"", "(");
         Set<String> used = new java.util.TreeSet<>();
         Matcher m = Pattern.compile("\"((?:account|block|conv|emote|friend|group|limits|login|msg|party|player|rate|request|sanction|server"
                 + "|settings|status)\\.[a-z_.]+)\"").matcher(source);

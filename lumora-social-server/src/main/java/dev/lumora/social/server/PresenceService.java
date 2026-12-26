@@ -80,6 +80,7 @@ final class PresenceService {
         if (text.isEmpty() || scope.equals("none")) {
             r.client().statuses.remove(key);
         } else {
+            hub.accounts.checkMuted(r.me());
             r.client().statuses.put(key, new String[]{text, scope});
         }
         return null;

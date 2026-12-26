@@ -40,7 +40,7 @@ final class PartyService {
 
     PartyService(Hub hub) {
         this.hub = hub;
-        hub.on("party.invite", LimitService.Limit.RATE_PARTY, this::invite);
+        hub.onUnlessMuted("party.invite", LimitService.Limit.RATE_PARTY, this::invite);
         hub.on("party.accept", null, this::accept);
         hub.on("party.decline", null, this::decline);
         hub.on("party.leave", null, r -> {

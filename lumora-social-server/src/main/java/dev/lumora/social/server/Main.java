@@ -50,6 +50,11 @@ public final class Main {
             return hub.onlineUsers();
         }
 
+        /** For the REST service. */
+        SocialApi hub() {
+            return hub.admin;
+        }
+
         @Override
         public void close() {
             ws.close();
@@ -157,6 +162,7 @@ public final class Main {
         Log.info("Lumora Social server listening on " + bind + ":" + r.port() + (tls != null ? " (TLS)" : " (no TLS)")
                 + ", data: " + where);
         ReleaseService releases = releasesPort == 0 ? null : releases(releasesPort, data, dev);
+        // releases.social(r.hub()); // REST agent
         CountDownLatch stop = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             Log.info("Stopping");

@@ -10,6 +10,7 @@ import dev.lumora.social.model.Presence;
 import dev.lumora.social.model.Profile;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -17,6 +18,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -44,10 +46,17 @@ final class Hub implements WsServer.Handler {
     static final class Refusal extends RuntimeException {
         private static final long serialVersionUID = 1L;
         final transient String[] args;
+        /** In how many milliseconds the same request can work; 0 if waiting does not help. */
+        private long retryAfter;
 
         Refusal(String code, String... args) {
             super(code, null, false, false);
             this.args = args;
+        }
+
+        Refusal retryAfter(long ms) {
+            retryAfter = Math.max(1, ms);
+            return this;
         }
     }
 
@@ -67,9 +76,15 @@ final class Hub implements WsServer.Handler {
     /** The handler answers itself, or this kind of request gets no answer. */
     static final Js.Obj ANSWERED = Js.obj();
 
-    /** @param rate how often an account may send it, null if there is no limit or the handler counts it itself */
-    private record Op(LimitService.Limit rate, Handler handler) {
+    /**
+     * @param rate  how often an account may send it, null if there is no limit or the handler counts it itself
+     * @param muted whether muted accounts may send it
+     */
+    private record Op(LimitService.Limit rate, boolean muted, Handler handler) {
     }
+
+    /** What this server offers beyond the first version of the protocol ({@code welcome.caps}). */
+    private static final List<String> CAPS = List.of("account");
 
     private static final SecureRandom RANDOM = new SecureRandom();
     /** Messages per user in 10 seconds unless the settings say otherwise (raised by tests that page through history). */
@@ -85,12 +100,15 @@ final class Hub implements WsServer.Handler {
     final PrivacyService privacy;
     final LimitService limits;
     final AccountService accounts;
+    final DeletionService deletions;
     final PresenceService presence;
     final CosmeticsService cosmetics;
     final FriendService friends;
     final ConversationService conversations;
     final GroupService groups;
     final PartyService parties;
+    /** For the REST service: overview, export and deletion of an account, punishments, limits. */
+    final SocialAdmin admin;
 
     private final ExecutorService verifyPool = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -129,14 +147,23 @@ final class Hub implements WsServer.Handler {
         privacy = new PrivacyService(state);
         limits = new LimitService();
         accounts = new AccountService(this);
+        deletions = new DeletionService(this);
         presence = new PresenceService(this);
         cosmetics = new CosmeticsService(this);
         friends = new FriendService(this);
         conversations = new ConversationService(this);
         groups = new GroupService(this);
         parties = new PartyService(this);
-        accounts.refresh();
+        admin = new SocialAdmin(this);
+        try {
+            accounts.load();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Ranks and bans cannot be read", e); // never run without knowing the bans
+        }
         timer.scheduleWithFixedDelay(accounts::refresh, rankRefreshSeconds, rankRefreshSeconds, TimeUnit.SECONDS);
+        timer.scheduleWithFixedDelay(accounts::forgetOld, 1, 60, TimeUnit.MINUTES);
+        every(1, accounts::endSanctions);
+        every(1, deletions::run);
         every(1, this::saveChanges);
         every(10, () -> writeAll |= store.checkNext(state));
         every(600, limits::prune);
@@ -158,7 +185,16 @@ final class Hub implements WsServer.Handler {
 
     /** Registers an operation of the protocol. */
     void on(String op, LimitService.Limit rate, Handler h) {
-        if (ops.put(op, new Op(rate, h)) != null) {
+        register(op, new Op(rate, true, h));
+    }
+
+    /** The same for one that reaches others with something new: refused while the account is muted. */
+    void onUnlessMuted(String op, LimitService.Limit rate, Handler h) {
+        register(op, new Op(rate, false, h));
+    }
+
+    private void register(String op, Op o) {
+        if (ops.put(op, o) != null) {
             throw new IllegalStateException("two handlers for " + op);
         }
     }
@@ -186,6 +222,22 @@ final class Hub implements WsServer.Handler {
     void whenStored(long message, Runnable stored, Runnable refused) {
         waiting.add(new Waiting(message, stored, refused));
         wakeSaver();
+    }
+
+    /** Waits until everything changed so far is stored. Never under the lock, or nothing could be stored. */
+    void flush() throws IOException {
+        CountDownLatch done = new CountDownLatch(1);
+        synchronized (this) {
+            whenStored(done::countDown);
+        }
+        try {
+            if (!done.await(10, TimeUnit.SECONDS)) {
+                throw new IOException("Saving takes too long");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted", e);
+        }
     }
 
     /** The next write takes the state too, even if only a message waits for it: messages refer to accounts. */
@@ -325,6 +377,8 @@ final class Hub implements WsServer.Handler {
         /** Players whose cosmetics this session watches (the players near it in the game). */
         Set<String> watching = new LinkedHashSet<>();
         boolean verifying;
+        /** What the client understands beyond the first version of the protocol. */
+        Set<String> caps = Set.of();
         /** The connection is gone (guarded by the hub's lock): a login that is still being checked must not count. */
         boolean closed;
 
@@ -358,7 +412,9 @@ final class Hub implements WsServer.Handler {
             }
             try {
                 synchronized (Hub.this) {
-                    handle(op, new Request(this, profile.uuid, o, rid));
+                    if (!closed) {
+                        handle(op, new Request(this, profile.uuid, o, rid));
+                    }
                 }
             } catch (Refusal r) {
                 conn.send(error(rid, r));
@@ -380,6 +436,7 @@ final class Hub implements WsServer.Handler {
                     return;
                 }
                 kind = "launcher".equals(Js.str(o, "client", "")) ? "launcher" : "game";
+                caps = Rules.caps(o.get("caps"));
                 serverId = Rules.newLoginId(RANDOM);
                 conn.send(Js.op("challenge").put("serverId", serverId).put("dev", dev).toString());
             } else if (op.equals("login") && serverId != null && !verifying) {
@@ -411,6 +468,10 @@ final class Hub implements WsServer.Handler {
                     reject(false, "account.banned");
                     return;
                 }
+                if (deletions.running(p.uuid)) {
+                    reject(true, "account.deleting");
+                    return;
+                }
                 if (sessions(p.uuid).size() >= limits.get(LimitService.Limit.CONNECTIONS)) {
                     reject(false, "account.too_many_connections");
                     return;
@@ -429,11 +490,26 @@ final class Hub implements WsServer.Handler {
         @Override
         public void onClose() {
             synchronized (Hub.this) {
-                closed = true;
-                if (profile != null) {
-                    logout(this);
-                }
+                gone();
             }
+        }
+
+        private void gone() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            if (profile != null) {
+                logout(this);
+            }
+        }
+    }
+
+    /** Ends all connections of an account. They count as gone at once, whatever the clients do. Under the lock. */
+    void end(String uuid, String code) {
+        for (Client c : List.copyOf(sessions(uuid))) {
+            c.reject(false, code);
+            c.gone();
         }
     }
 
@@ -446,6 +522,7 @@ final class Hub implements WsServer.Handler {
         Log.info("Login " + p.name + " (" + c.kind + ")");
         audit(p.uuid, "login", c.kind, renamed ? "renamed to " + p.name : null);
         c.conn.send(welcome(p.uuid).toString());
+        c.conn.send(accounts.json(p.uuid));
         if (renamed) {
             accounts.renamed(p.uuid);
         }
@@ -464,7 +541,8 @@ final class Hub implements WsServer.Handler {
                 .put("requests", friends.requestsJson(uuid)).put("groups", groupList)
                 .put("conversations", Js.array(convs, ConversationInfo::json))
                 .put("party", parties.json(uuid)).put("partyInvites", parties.invitesJson(uuid))
-                .put("settings", accounts.settingsJson(uuid)).put("blocked", friends.blockedJson(uuid)).json();
+                .put("settings", accounts.settingsJson(uuid)).put("blocked", friends.blockedJson(uuid))
+                .put("caps", Js.array(CAPS, Js::prim)).put("limits", limits.forClients()).json();
     }
 
     private void logout(Client c) {
@@ -497,6 +575,9 @@ final class Hub implements WsServer.Handler {
         if (op == null) {
             throw new Refusal("request.unknown", Rules.clean(name, 32, false));
         }
+        if (!op.muted) {
+            accounts.checkMuted(r.me);
+        }
         long changesBefore = state.changes;
         if (op.rate != null) {
             limits.take(r.me, op.rate);
@@ -515,8 +596,8 @@ final class Hub implements WsServer.Handler {
 
     static String error(long rid, Refusal r) {
         String code = r.getMessage();
-        return Js.op("error").put("rid", rid).put("code", code).put("args", args(r.args)).put("message", Texts.text(code, r.args))
-                .toString();
+        Js.Obj o = Js.op("error").put("rid", rid).put("code", code).put("args", args(r.args)).put("message", Texts.text(code, r.args));
+        return (r.retryAfter > 0 ? o.put("retryAfter", r.retryAfter) : o).toString();
     }
 
     private static JsonArray args(String... args) {

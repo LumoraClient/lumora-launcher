@@ -340,7 +340,7 @@ final class Hub implements WsServer.Handler {
         }
         persist();
         synchronized (this) {
-            writeAll = state.changes != written; // what was stored may have moved read marks
+            writeAll |= state.changes != written; // what was stored may have moved read marks
         }
         persist();
         store.close();

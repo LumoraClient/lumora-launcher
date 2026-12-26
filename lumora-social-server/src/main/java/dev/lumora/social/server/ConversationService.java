@@ -111,14 +111,19 @@ final class ConversationService {
         Long dup = nonce.isEmpty() ? null : state.byNonce(me, conv, nonce);
         if (dup != null) {
             // repeated after a reconnect: confirm the stored message again
+            Runnable refused = () -> c.conn.send(Hub.error(rid, new Hub.Refusal("server.internal")));
             hub.whenStored(dup, () -> {
+                if (!dup.equals(state.byNonce(me, conv, nonce))) {
+                    refused.run(); // the store did not take the first one
+                    return;
+                }
                 for (ChatMessage m : state.messages.getOrDefault(conv, new ArrayDeque<>())) {
                     if (m.id == dup) {
                         c.conn.send(Js.op("msg").put("message", m.json()).put("nonce", nonce).toString());
                     }
                 }
                 ok(c, rid);
-            }, () -> c.conn.send(Hub.error(rid, new Hub.Refusal("server.internal"))));
+            }, refused);
             return Hub.ANSWERED;
         }
         hub.accounts.checkMuted(me);

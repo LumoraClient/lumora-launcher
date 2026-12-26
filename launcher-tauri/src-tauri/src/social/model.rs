@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::rules;
+use crate::UiError;
 
 pub fn text<'a>(o: &'a Value, key: &str) -> &'a str {
     o.get(key).and_then(Value::as_str).unwrap_or("")
@@ -21,6 +22,132 @@ pub fn flag(o: &Value, key: &str) -> bool {
 
 pub fn list<T>(o: &Value, key: &str, read: impl Fn(&Value) -> Option<T>) -> Vec<T> {
     o.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(read).collect()).unwrap_or_default()
+}
+
+/// Why something failed; `retry_after` (ms) is how long the server wants the player to wait, 0 when it does not say.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Failure {
+    #[serde(flatten)]
+    pub error: UiError,
+    #[serde(skip_serializing_if = "none")]
+    pub retry_after: i64,
+}
+
+fn none(ms: &i64) -> bool {
+    *ms == 0
+}
+
+impl Failure {
+    pub fn new(error: UiError, retry_after: i64) -> Self {
+        // more than a day is no waiting time but a mistake
+        Self { error, retry_after: if (1..=86_400_000).contains(&retry_after) { retry_after } else { 0 } }
+    }
+}
+
+impl From<UiError> for Failure {
+    fn from(error: UiError) -> Self {
+        Self::new(error, 0)
+    }
+}
+
+/// How long texts may be on this server; without a word from it (older server) or with nonsense the values from before.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limits {
+    pub message: usize,
+    pub group_name: usize,
+    pub group_description: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { message: 500, group_name: 32, group_description: 300 }
+    }
+}
+
+impl Limits {
+    pub fn read(o: Option<&Value>) -> Self {
+        let old = Self::default();
+        let limit = |key: &str, cap: usize, old: usize| {
+            let n = o.and_then(|o| o.get(key)).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+            n.filter(|n| (1..=cap).contains(n)).unwrap_or(old)
+        };
+        Self {
+            message: limit("message", rules::MESSAGE_CAP, old.message),
+            group_name: limit("groupName", rules::GROUP_NAME_CAP, old.group_name),
+            group_description: limit("groupDescription", rules::GROUP_DESCRIPTION_CAP, old.group_description),
+        }
+    }
+}
+
+/// The deletion of the own account that was asked for; until `due` the player can keep it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Deletion {
+    pub requested: i64,
+    pub due: i64,
+}
+
+impl Deletion {
+    pub fn read(o: Option<&Value>) -> Option<Self> {
+        let o = o?;
+        Some(Self { requested: num(o, "requested").max(0), due: num(o, "due") }).filter(|d| d.due > 0)
+    }
+}
+
+/// What the server says about the own account while connected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub deletion: Option<Deletion>,
+    /// End of a mute (ms), 0 = none, -1 = for good.
+    pub muted_until: i64,
+}
+
+impl Account {
+    pub fn read(o: &Value) -> Self {
+        Self { deletion: Deletion::read(o.get("deletion")), muted_until: num(o, "mutedUntil").max(-1) }
+    }
+}
+
+/// A punishment in force; `expires` 0 = for good.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Sanction {
+    pub kind: &'static str,
+    pub reason: String,
+    pub issued: i64,
+    pub expires: i64,
+}
+
+impl Sanction {
+    fn read(o: &Value) -> Option<Self> {
+        let kind = ["warning", "mute", "ban"].into_iter().find(|k| *k == text(o, "kind"))?;
+        let reason = rules::clean(text(o, "reason"), 500, false);
+        Some(Self { kind, reason, issued: num(o, "issued").max(0), expires: num(o, "expires").max(0) })
+    }
+}
+
+/// The own account as `/api/v1/me` tells it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overview {
+    #[serde(flatten)]
+    pub profile: Profile,
+    /// 0 when the server does not say.
+    pub first_seen: i64,
+    pub deletion: Option<Deletion>,
+    pub sanctions: Vec<Sanction>,
+}
+
+impl Overview {
+    pub fn read(o: &Value) -> Option<Self> {
+        Some(Self {
+            profile: Profile::read(o)?,
+            first_seen: num(o, "firstSeen").max(0),
+            deletion: Deletion::read(o.get("deletion")),
+            sanctions: list(o, "sanctions", Sanction::read),
+        })
+    }
 }
 
 /// A Minecraft profile: UUID (32 hex digits, no dashes) and current name. `rank` is the Lumora rank where the server
@@ -185,8 +312,8 @@ impl Group {
         Some(Self {
             id: id.to_string(),
             conv: format!("g:{id}"),
-            name: rules::clean(text(o, "name"), rules::GROUP_NAME_MAX, false),
-            description: rules::clean(text(o, "description"), rules::GROUP_DESCRIPTION_MAX, true),
+            name: rules::clean(text(o, "name"), rules::GROUP_NAME_CAP, false),
+            description: rules::clean(text(o, "description"), rules::GROUP_DESCRIPTION_CAP, true),
             icon: rules::icon(text(o, "icon")),
             color: rules::color(num(o, "color")),
             owner: rules::uuid(text(o, "owner"))?,
@@ -220,7 +347,7 @@ impl ChatMessage {
             id,
             conv,
             sender: rules::uuid(text(o, "sender"))?,
-            text: if deleted { String::new() } else { rules::clean(text(o, "text"), rules::MESSAGE_MAX, true) },
+            text: if deleted { String::new() } else { rules::clean(text(o, "text"), rules::MESSAGE_CAP, true) },
             at: num(o, "at"),
             edited: num(o, "edited").max(0),
             deleted,

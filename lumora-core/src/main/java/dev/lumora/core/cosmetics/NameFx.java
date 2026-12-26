@@ -27,6 +27,14 @@ public final class NameFx {
             return name().toLowerCase(Locale.ROOT);
         }
 
+        /** Only colours and light, the letters stay as they are: the menu lists it under "effect", all others under "style". */
+        public boolean colorsOnly() {
+            return switch (this) {
+                case GRADIENT, SCROLLING, RAINBOW, GLOWING, SHIMMER, FADE, BLINKING, NEON, CHROMATIC, METALLIC, OUTLINE, SHADOW -> true;
+                default -> false;
+            };
+        }
+
         /** The effect with this id, or {@code null}. */
         public static Effect of(String id) {
             for (Effect e : values()) {

@@ -229,7 +229,7 @@ public final class CosmeticRegistry {
     }
 
     private static String nameSlot(JsonObject o, NameStyle style) {
-        return CosmeticSlot.normalize(str(o, "slot", (style.title() ? CosmeticSlot.TITLE : style.symbol() != null ? CosmeticSlot.NAME_TAG : CosmeticSlot.NAME_STYLE).id()));
+        return CosmeticSlot.normalize(str(o, "slot", style.title() ? "title" : style.symbol() != null ? "name_tag" : CosmeticSlot.NAME_STYLE.id()));
     }
 
     private Map<String, Animation> stateAnimations(JsonObject o, Map<String, Animation> available, String id) {

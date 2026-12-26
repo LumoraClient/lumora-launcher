@@ -95,7 +95,8 @@ class CosmeticOptionsTest {
                 }
             }
         }
-        assertEquals(List.of(), registry.cosmetic("title_legend").options());
+        assertEquals(List.of(), CosmeticOption.specs(CosmeticOption.defaults(
+                new NameStyle(null, true, "Legend", NameStyle.Color.WHITE, null), "title", RenderMode.CUTOUT, false, null), null), "a title has only its colour");
     }
 
     /** Speed, strength and colour of an animated name are offered exactly when they change what is drawn. */

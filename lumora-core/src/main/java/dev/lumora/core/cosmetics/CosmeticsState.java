@@ -329,9 +329,13 @@ public final class CosmeticsState {
         }
     }
 
-    /** Forgets ids that no longer exist (removed own content). */
+    /** Forgets what no longer exists, and all but the first of several cosmetics whose places have become one. */
     public synchronized void prune(CosmeticRegistry registry) {
-        if (equipped.removeIf(id -> registry.cosmetic(id) == null)) {
+        Set<String> taken = new java.util.HashSet<>();
+        if (equipped.removeIf(id -> {
+            CosmeticDefinition d = registry.cosmetic(id);
+            return d == null || !taken.add(d.slot());
+        })) {
             save();
         }
     }

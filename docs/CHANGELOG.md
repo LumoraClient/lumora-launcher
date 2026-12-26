@@ -8,8 +8,10 @@ Alles gilt für 1.8.9 bis 26.3.
 **Cosmetics & Emotes**
 - **Neues Haustier „Mini-Me“:** Eine kleine Ausgabe von dir mit deinem eigenen Skin läuft dir hinterher, winkt dir zu und setzt sich hin, wenn du stehen bleibst.
 - **Neues Haustier „Panda“:** Er watschelt dir hinterher, setzt sich hin, wenn du stehen bleibst, und knabbert an seinem Bambus. In Schwarz, Braun und Rot.
-- **Neue „Verzauberte Aura“:** Ein Schimmer läuft über deinen Körper und leuchtende Runen schweben zu dir. In Lila, Cyan und Gold.
-- **Flammenaura neu gemacht:** Statt kleiner Klötzchen lodert jetzt ein echtes Feuer mit aufsteigenden Funken um deine Beine. In Orange, Blau und Grün.
+- **Menü aufgeräumt, 25 statt 30 Plätze:** Zusammen sind jetzt Füße und Schuhe, Taille und Hüfte sowie „Um den Spieler“ und Aura („Umgebung & Aura“). Dort passt nur noch ein Cosmetic hin, von zwei angelegten bleibt das erste. Die Plätze der Tiere heißen „Walking Pet“ und „Flying Pet“.
+- **NameTags:** Der Namensstil heißt jetzt „NameTag“ und ist in „Effekt“ und „Style“ sortiert. Die Symbole hinter dem Namen und die Titel für die Tabliste sind weg.
+- **Neuer „Verzauberter Effekt“ (vorher „Verzauberte Aura“), bei den Partikeleffekten:** Ein Schimmer läuft über deinen Körper und leuchtende Runen schweben zu dir. In Lila, Cyan und Gold.
+- **Aus der Flammenaura wird „Flammen-Underglow“, beim Underglow:** Statt kleiner Klötzchen lodert jetzt ein echtes Feuer mit aufsteigenden Funken um deine Beine. In Orange, Blau und Grün.
 - **Leuchtende Cosmetics überall gleich hell:** In 1.16.5 bis 1.18.2 waren sie bei Tag zu weiß, ab 1.19.4 zu dunkel.
 - **Einstellungen für jedes Cosmetic:** Höhe, Position, Größe, Drehung, eigene Farbe mit Farbwähler, Deckkraft, Leuchten und Tempo, je nachdem, was zum Cosmetic passt. Die Vorschau zeigt alles sofort, ein Rechtsklick setzt einen Wert zurück.
 - **Haustiere in der ersten Person:** Du siehst deine Haustiere und Begleiter jetzt auch, wenn du aus deinen eigenen Augen schaust. Fliegende Begleiter bleiben dabei am Bildrand. Abschaltbar.

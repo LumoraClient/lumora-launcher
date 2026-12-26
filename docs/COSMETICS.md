@@ -44,8 +44,7 @@ Platz anklicken: die beiden Emotes tauschen. „Bearbeiten“ öffnet das Rad mi
 | Leuchten | an oder aus |
 | Tempo | 25–200 %, nur bei animierten |
 
-Haustiere haben Höhe, Größe, Farbe, Leuchten und Tempo, animierte Namen Farbe, Tempo und Stärke, Symbole und Titel nur ihre
-Varianten. Ziehen oder Mausrad ändert einen Wert, ein Rechtsklick setzt ihn zurück. Alles gilt sofort für Vorschau und
+Haustiere haben Höhe, Größe, Farbe, Leuchten und Tempo, animierte Namen Farbe, Tempo und Stärke, eigene Symbole und Titel nichts. Ziehen oder Mausrad ändert einen Wert, ein Rechtsklick setzt ihn zurück. Alles gilt sofort für Vorschau und
 angelegtes Cosmetic, für andere Spieler kurz nach der letzten Änderung.
 
 Einstellungen: eigene Cosmetics zeigen, Cosmetics anderer Spieler zeigen, Sichtbar für, animierte Cosmetics, Haustiere in der Ego-Ansicht, animierte Namen in der Tab-Liste und im Chat, Emote beim Laufen beenden, Kamera beim Emote nach
@@ -53,19 +52,20 @@ hinten (dritte Person, danach zurück). Gespeichert in `config/lumora/cosmetics.
 
 ## Plätze
 
-Jeder Platz trägt ein Cosmetic, alle 30 lassen sich gleichzeitig belegen. In der Seitenleiste des Menüs stehen sie unter
+Jeder Platz trägt ein Cosmetic, alle 25 lassen sich gleichzeitig belegen. In der Seitenleiste des Menüs stehen sie unter
 „Plätze“: Ein Klick zeigt, was dort passt, ein Punkt heißt belegt, ein Rechtsklick legt es ab.
 
 | Bereich | `slot` |
 |---|---|
 | Kopf | `head` (früher `head_top`), `face`, `eyes`, `ears`, `forehead`, `above_head`, `behind_head` |
-| Oberkörper | `neck`, `shoulders`, `chest`, `back`, `wings`, `cape`, `waist`, `hip` |
-| Arme und Beine | `arms`, `hands`, `legs`, `feet`, `shoes` |
-| Umgebung | `around`, `ground` (auch `underglow`), `aura`, `particles` (früher `trail`) |
-| Begleiter | `pet` (am Boden), `shoulder_pet` (früher `shoulder`), `companion` (schwebend) |
-| Name | `name_style` (auch `name_effect`: Farben und Bewegung des Namens selbst), `name_tag` (Symbol hinter dem Namen), `title` (über dem Namen, in der Tabliste dahinter) |
+| Oberkörper | `neck`, `shoulders`, `chest`, `back`, `wings`, `cape`, `waist` (Taille und Hüfte, auch `hip`) |
+| Arme und Beine | `arms`, `hands`, `legs`, `feet` (Füße und Schuhe, auch `shoes`) |
+| Umgebung | `around` (um den Spieler und Aura, auch `aura`), `ground` (auch `underglow`), `particles` (früher `trail`) |
+| Begleiter | `pet` (läuft hinterher), `shoulder_pet` (früher `shoulder`), `companion` (fliegt hinterher) |
+| NameTag | `name_style` (auch `name_effect`: Farben und Bewegung des Namens selbst) |
 
-**Name:** Symbole und Titel laufen über das Namensschild-Register des Kerns, in allen Versionen ohne eigenen Code. Symbole
+**Symbole und Titel** gibt es nur noch als eigene Dateien (siehe „Eigene Cosmetics“), im Menü unter der Kategorie
+„NameTags“. Sie laufen über das Namensschild-Register des Kerns, in allen Versionen ohne eigenen Code. Symbole
 von Addons gehen vor, ihre Zeilen stehen neben dem Titel. Das eigene Namensschild zeigt Minecraft nur mit dem Modul
 „Name Tags“ (F5), in der Tabliste steht der Titel immer. Dafür fragt der Client auch die Spieler der Tabliste ab (mit denen in der Nähe
 höchstens 128).
@@ -78,7 +78,7 @@ höchstens 128).
 | Neue Kopfbedeckungen | `straw_hat`, `propeller_cap`, `bucket_hat`, `safari_hat`, `flower_crown`, `pumpkin_head`, `mushroom_cap`, `panda_hat`, `fox_hat`, `frog_hat`, `sand_castle`, `miner_helmet`, `steampunk_goggles_hat`, `pirate_hat`, `viking_helmet`, `santa_hat`, `snow_beanie`, `turkey_hat`, `chef_hat` |
 | Augen und Taille | `cyber_visor`, `beach_sunglasses`, `swim_ring` |
 | Haustiere am Boden | `puppy`, `kitten`, `bunny`, `baby_penguin`, `panda`, `mini_me`, `slime` |
-| Auren | `flame_aura`, `enchanted_aura` |
+| Boden, Aura und Effekte | `underglow`, `flame_aura` („Flammen-Underglow“, Platz `ground`), `rune_circle`, `enchanted_aura` („Verzauberter Effekt“, Platz `particles`), `sparkle_trail` |
 | Schwebende Begleiter | `spirit_orb`, `mini_dragon`, `ghost`, `bee`, `tiny_ufo` |
 
 **Mini-Me (`mini_me`):** Mit `"skin": true` im Index zeichnet der Client das Modell mit dem Skin des Trägers statt mit der
@@ -88,8 +88,9 @@ eigenen Textur (`PlayerInput.skin`). Die eigene Textur springt ein, solange der 
 **Leuchtende Cosmetics (`"render": "emissive"`):** Sie mischen sich in allen Versionen gleich mit dem Hintergrund und sind überall
 gleich hell. Der Kern richtet dafür ihre Normalen nach oben (`CosmeticMesh.glow`) und zeichnet sie zuletzt.
 
-## Animierte Namen
+## NameTags (animierte Namen)
 
+Im Menü stehen sie in zwei Abschnitten: „Effekt“ (nur Farben und Licht, `NameFx.Effect.colorsOnly`) und „Style“ (alles andere).
 Der Platz `name_style` animiert den Spielernamen, Buchstabe für Buchstabe und mit frei gemischten Farben. Er lässt sich mit
 Symbol und Titel kombinieren. Ein solches Cosmetic hat kein Modell, sondern das Feld `effect`:
 

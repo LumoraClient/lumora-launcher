@@ -50,18 +50,19 @@ class AuraTest {
 
     @Test
     void whatGlowsIsDrawnLast() {
-        PlayerFrame f = frame("flame_aura", "straw_hat", "cyber_visor", "sneakers");
-        assertEquals(4, f.count());
+        PlayerFrame f = frame("flame_aura", "straw_hat", "cyber_visor", "sneakers", "enchanted_aura");
+        assertEquals(5, f.count());
         List<Boolean> glows = new ArrayList<>();
         for (int i = 0; i < f.count(); i++) {
             glows.add(f.item(i).render() == RenderMode.EMISSIVE);
         }
-        assertEquals(List.of(false, false, true, true), glows);
+        assertEquals(List.of(false, false, true, true, true), glows);
     }
 
     @Test
-    void theAurasStayInOnePlace() {
-        assertEquals(registry.cosmetic("flame_aura").slot(), registry.cosmetic("enchanted_aura").slot());
+    void theirPlacesAndColours() {
+        assertEquals(CosmeticSlot.GROUND.id(), registry.cosmetic("flame_aura").slot());
+        assertEquals(CosmeticSlot.PARTICLES.id(), registry.cosmetic("enchanted_aura").slot());
         assertEquals(List.of("orange", "blue", "green"), registry.cosmetic("flame_aura").variants().stream().map(CosmeticDefinition.Variant::id).toList());
         assertEquals(List.of("purple", "cyan", "gold"), registry.cosmetic("enchanted_aura").variants().stream().map(CosmeticDefinition.Variant::id).toList());
     }

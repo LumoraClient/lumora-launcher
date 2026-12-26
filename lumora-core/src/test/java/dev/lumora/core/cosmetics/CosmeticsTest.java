@@ -491,7 +491,7 @@ class CosmeticsTest {
         PlayerInput in = new PlayerInput();
         in.self = true;
         in.id = UUID.randomUUID();
-        assertEquals(slots - 3, c.frame(in).count(), "all but the three places at the name are drawn at the model");
+        assertEquals(slots - 1, c.frame(in).count(), "all but the name are drawn at the model");
         // the whole outfit survives the server's rules and shows on another client
         CosmeticsSync sync = new CosmeticsSync(c, () -> null, () -> null);
         com.google.gson.JsonArray sent = dev.lumora.social.Rules.cosmetics(sync.ownLoadout());
@@ -503,8 +503,8 @@ class CosmeticsTest {
         viewerSync.loadout("0f8fad5bd9cb469fa16570867728950e", sent);
         in.reset();
         in.id = other;
-        assertEquals(slots - 3, viewer.frame(in).count());
-        assertEquals(3, viewer.names(other).size());
+        assertEquals(slots - 1, viewer.frame(in).count());
+        assertEquals(1, viewer.names(other).size());
         assertTrue(viewerSync.anyNames());
         viewer.options(true, false, true, true);
         assertTrue(viewer.names(other).isEmpty(), "cosmetics of others are hidden, names too");
@@ -564,12 +564,44 @@ class CosmeticsTest {
         assertEquals(CosmeticSlot.HEAD, CosmeticSlot.of("head_top"));
         assertEquals(CosmeticSlot.SHOULDER_PET, CosmeticSlot.of("shoulder"));
         assertEquals(CosmeticSlot.PARTICLES, CosmeticSlot.of("trail"));
+        assertEquals(CosmeticSlot.FEET, CosmeticSlot.of("shoes"));
+        assertEquals(CosmeticSlot.WAIST, CosmeticSlot.of("hip"));
+        assertEquals(CosmeticSlot.AROUND, CosmeticSlot.of("aura"));
         assertNull(CosmeticSlot.of("my_own"));
         assertEquals("my_own", CosmeticSlot.normalize("my_own"));
     }
 
+    /** What was saved while the places were still apart: of two that now share one, the first stays; removed ones go. */
+    @Test
+    void savedOutfitFitsTheJoinedPlaces(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("cosmetics.json");
+        Files.writeString(file, "{\"equipped\":[\"belt\",\"tag_star\",\"title_legend\",\"sneakers\",\"hip_pouch\",\"winged_anklets\",\"flame_aura\",\"rune_circle\"]}");
+        CosmeticRegistry r = new CosmeticRegistry(null);
+        r.loadBuiltIn();
+        CosmeticsState s = new CosmeticsState(file);
+        s.load();
+        s.prune(r);
+        assertEquals(java.util.Set.of("belt", "sneakers", "flame_aura", "rune_circle"), s.equipped());
+    }
+
+    /** The menu's two groups of animated names, in the order in which they are listed. */
+    @Test
+    void nameTagsAreEffectsOrStyles() {
+        CosmeticRegistry r = new CosmeticRegistry(null);
+        r.loadBuiltIn();
+        List<NameFx.Effect> listed = r.cosmetics().stream().filter(d -> d.nameStyle() != null).map(d -> d.nameStyle().effect()).toList();
+        assertEquals(NameFx.Effect.values().length, listed.size(), "only animated names are built in");
+        assertEquals("[GRADIENT, SCROLLING, RAINBOW, GLOWING, SHIMMER, FADE, BLINKING, NEON, CHROMATIC, METALLIC, OUTLINE, SHADOW]",
+                listed.stream().filter(NameFx.Effect::colorsOnly).toList().toString());
+        assertEquals("[WAVE, BOUNCE, SHAKING, GLITCH, TYPEWRITER, RADAR, BINARY, ITERATING, FLIPPING, HOLOGRAM, GOLDEN_SHINE, FIRE, ICE,"
+                + " MATRIX, ELECTRIC, MAGIC, DRAGON, GALAXY, SAKURA, SNOWFALL]",
+                listed.stream().filter(e -> !e.colorsOnly()).toList().toString());
+    }
+
     @Test
     void symbolAndTitleAtTheName(@TempDir Path dir) throws Exception {
+        custom(dir, "star", "{\"symbol\": \"\u2605\"}");
+        custom(dir, "legend", "{\"title\": \"Legende\", \"color\": \"cyan\"}");
         Path mine = Files.createDirectories(dir.resolve("cosmetics/my_title"));
         Files.writeString(mine.resolve("cosmetic.json"), "{\"title\": \"\u00a74Chef\u00a7l\", \"color\": \"red\"}");
         List<String> warnings = new ArrayList<>();
@@ -578,7 +610,7 @@ class CosmeticsTest {
         r.loadCustom(dir);
         assertEquals(List.of(), warnings);
         Cosmetics c = new Cosmetics(r, new CosmeticsState(null));
-        CosmeticNames names = new CosmeticNames(c, key -> key.endsWith("title_legend") ? "Legende" : key);
+        CosmeticNames names = new CosmeticNames(c, key -> key);
         dev.lumora.core.render.NameTagRegistry tags = new dev.lumora.core.render.NameTagRegistry(null);
         assertFalse(tags.active());
         dev.lumora.api.Registration reg = tags.registerFallback(names);
@@ -586,17 +618,16 @@ class CosmeticsTest {
         UUID me = UUID.randomUUID();
         c.self(me);
         assertTrue(tags.icon(me, dev.lumora.api.render.NameTags.Place.WORLD).isEmpty());
-        c.equip(r.cosmetic("tag_star"));
-        c.equip(r.cosmetic("title_legend"));
-        c.state().setOptions("title_legend", CosmeticsState.Options.DEFAULT.withVariant("cyan"));
+        c.equip(r.cosmetic("custom:star"));
+        c.equip(r.cosmetic("custom:legend"));
         assertEquals("\u2605", tags.icon(me, dev.lumora.api.render.NameTags.Place.WORLD).orElseThrow().glyph());
         assertEquals("\u2605 Legende", tags.icon(me, dev.lumora.api.render.NameTags.Place.TAB_LIST).orElseThrow().glyph());
         assertEquals("\u00a7bLegende", tags.lines(me).orElseThrow().above());
         assertTrue(tags.lines(UUID.randomUUID()).isEmpty(), "only the own name");
-        // an own title replaces it: formatting codes are taken out, and it is not sent
+        // another title replaces it: formatting codes are taken out, and own files are not sent
         c.equip(r.cosmetic("custom:my_title"));
         assertEquals("\u00a7c4Chefl", tags.lines(me).orElseThrow().above());
-        assertEquals(1, new CosmeticsSync(c, () -> null, () -> null).ownLoadout().size());
+        assertEquals(0, new CosmeticsSync(c, () -> null, () -> null).ownLoadout().size());
         // only a title and a symbol: nothing to draw at the model
         PlayerInput in = new PlayerInput();
         in.self = true;
@@ -604,6 +635,10 @@ class CosmeticsTest {
         assertNull(c.frame(in));
         reg.unregister();
         assertFalse(tags.active());
+    }
+
+    private static void custom(Path dir, String name, String json) throws Exception {
+        Files.writeString(Files.createDirectories(dir.resolve("cosmetics/" + name)).resolve("cosmetic.json"), json);
     }
 
     private static void sleep(long ms) {

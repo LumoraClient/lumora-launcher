@@ -63,18 +63,30 @@ Name, Symbol, Beschreibung und Rollen einer Gruppe bearbeitet man im Launcher. I
   Cosmetics, keine Emotes, keine Statuszeilen, keine Party-Einladungen und kein Badge. Offene Einladungen und eine
   gemeinsame Party enden: Wer sie leitet, bleibt, sonst verlässt sie, wer blockiert. Alte Nachrichten lassen sich danach
   noch löschen, aber nicht mehr bearbeiten.
-- **Sperren:** Der Administrator sperrt ein Konto mit `--ban`. Verbindungen enden dann innerhalb von 30 s, eine neue
-  Anmeldung wird abgelehnt.
+- **Strafen:** Moderatoren (Team, Founder) verwarnen, stellen stumm oder sperren, jeweils mit Grund und auf Wunsch mit Ende
+  ([SOCIAL_API.md](SOCIAL_API.md)). Das geht nur bei Konten mit niedrigerem Rang und nie beim eigenen, auch beim Aufheben. Eine
+  Strafe wirkt sofort auf allen Verbindungen und endet von selbst. Stummgeschaltet darf man lesen, löschen, verlassen und
+  blockieren, aber nichts Neues an andere richten: Nachrichten senden und bearbeiten, Statuszeilen, Gruppen erstellen und
+  ändern, Mitglieder und Rollen hinzufügen, Party-Einladungen, Freundschaftsanfragen. Eine Verwarnung sieht man als Hinweis,
+  wenn man verbunden ist, und immer in der Kontoübersicht.
+- **Sperren durch den Administrator:** `--ban` sperrt ein Konto dauerhaft. Verbindungen enden dann innerhalb von 30 s, eine
+  neue Anmeldung wird abgelehnt.
+- **Konto mitnehmen und löschen:** Der Export enthält alles, was zum eigenen Konto gespeichert ist, von anderen nur UUID und
+  Name. Eine Löschung wird nach 7 Tagen ausgeführt. Anmelden bricht sie nicht ab, nur „Behalten“. Danach sind Freunde, Anfragen,
+  Blockierungen in beide Richtungen, Einstellungen, Lesestände, Namen und alle eigenen Nachrichten weg, Direktunterhaltungen
+  ganz. Eigene Gruppen gehen an das nächste Mitglied wie beim Verlassen. Es bleiben Protokolleinträge ohne Bezug zum Konto und
+  Strafen, bis sie enden: Eine Sperre lässt sich durch Löschen nicht umgehen. Sicherungen der Datenbank enthalten das Konto noch bis zu
+  14 Tage.
 - **Gruppen:** Neue Mitglieder lesen und finden nur, was seit ihrem Beitritt geschrieben wurde.
 - **Lumora-Badge:** Das Spiel fragt den Server, welche Spieler in der Tab-Liste und in der Nähe gerade mit Lumora
   spielen. Der Server antwortet nur mit Ja oder Nein und dem Lumora-Rang und lässt Spieler aus, die ihr Badge ausgeschaltet haben oder die
   mit dem Fragenden blockiert sind. Nur Spieler, die gerade im Spiel sind, zählen (der Launcher allein nicht).
 - **Eingaben** werden auf beiden Seiten bereinigt (Steuer- und Bidi-Zeichen, Minecraft-Formatcodes). Längen: Nachricht
   500 Zeichen, Gruppenname 32, Beschreibung 300, Rolle 20.
-- **Grenzen gegen Missbrauch:** 12 Nachrichten in 10 Sekunden, 10 Freundschaftsanfragen pro Minute, 5 neue Gruppen in
+- **Grenzen gegen Missbrauch** (Standardwerte, siehe Abschnitt 5): 12 Nachrichten in 10 Sekunden, 10 Freundschaftsanfragen pro Minute, 5 neue Gruppen in
   10 Minuten, 300 Freunde, 30 Gruppen pro Spieler, 100 Mitglieder und 12 Rollen pro Gruppe, 6 gleichzeitige
   Verbindungen pro Konto, 60 Änderungen an Gruppen pro Minute, 16 Verbindungen pro IP-Adresse (hinter dem Proxy aus `X-Real-IP`, nur von Loopback übernommen), 20
-  Nachrichten pro Sekunde je Verbindung, 20 Badge-Abfragen pro Minute. Frames über 64 KiB werden abgelehnt.
+  Nachrichten pro Sekunde je Verbindung, 20 Badge-Abfragen und 60 Party-Aktionen pro Minute, 32 Statuszeilen je Verbindung. Frames über 64 KiB werden abgelehnt.
 - **Rechte in Gruppen:** Der Owner darf alles. Rollen mit „darf verwalten“ dürfen Mitglieder hinzufügen und entfernen
   (keine anderen verwaltenden) sowie Name und Beschreibung ändern. Hinzufügen kann man nur eigene Freunde. Verlässt
   der Owner die Gruppe, geht sie an das dienstälteste verwaltende Mitglied, sonst an das dienstälteste Mitglied.
@@ -118,6 +130,10 @@ java -jar lumora-social-server.jar [--port 25600] [--bind 0.0.0.0] [--data ./lum
 Das Datenbankschema entsteht beim Start aus `db/V*.sql` (Tabelle `schema_version`), spätere Änderungen kommen als neue
 Migrationsdateien dazu. `GET /health` antwortet mit `ok`.
 
+An einer Datenbank arbeitet immer nur ein Server: Er hält auf einer eigenen Verbindung eine Sperre (Advisory Lock). Ein zweiter
+wartet 30 s auf das Ende des ersten und startet sonst nicht. Zusätzlich prüft jeder Schreibvorgang, dass seit dem eigenen Start
+kein anderer Server gestartet ist. `--set-role`, `--ban` und `--release-token` gehen weiter neben dem laufenden Server.
+
 ## 5. Technik
 
 - Client (`lumora-social`, im Launcher und gebündelt in jeder Lumora-Mod): WebSocket über `java.net.http`, keine
@@ -130,8 +146,23 @@ Migrationsdateien dazu. `GET /health` antwortet mit `ok`.
   ist, und eine Nachricht geht erst dann an die anderen. Ein eigener Thread schreibt, nie unter der Sperre des Servers, und
   Anfragen in derselben Zeit teilen sich einen Schreibvorgang. Der Rest (letztes Erscheinen, Lesestand) wird einmal pro
   Sekunde geschrieben. Lehnt die Datenbank eine Zeile ab, fehlt nur diese, und das Log nennt nur Tabelle und Fehlernummer.
-  `PgStore` vergleicht mit dem zuletzt geschriebenen Stand und schreibt die geänderten Zeilen in einer Transaktion
-  (Treiber `org.postgresql:postgresql`); ohne Datenbank schreibt `FileStore` atomar in Dateien.
+  `State` merkt sich, welche Konten und Gruppen sich geändert haben. `PgStore` vergleicht nur diese mit dem zuletzt
+  geschriebenen Stand und schreibt die geänderten Zeilen in einer Transaktion (Treiber `org.postgresql:postgresql`). Damit eine
+  vergessene Notiz nichts verliert, wird alle 10 s ein Sechzigstel des ganzen Zustands verglichen und beim Beenden alles; das Log
+  meldet einen Fund. Ohne Datenbank schreibt `FileStore` atomar in Dateien.
+- Aufbau: `Hub` hält Verbindungen, Anmeldung, Senden und Speichern. Jede Operation steht in seiner Tabelle, mit ihrem Limit und
+  ob sie mit einer Stummschaltung erlaubt ist, und gehört einem Dienst: `FriendService`, `ConversationService`,
+  `GroupService`, `PartyService`, `PresenceService`, `CosmeticsService`, `AccountService` (Namen, Einstellungen, Ränge,
+  Strafen), `DeletionService`. Alle teilen eine Sperre. Wer was sehen und tun darf, steht nur in `PrivacyService`. Die
+  HTTPS-Anfragen kommen über `SocialAdmin` (Schnittstelle `SocialApi`): erst speichern, dann wirken lassen.
+- Eine Nachricht gehört erst zu ihrer Unterhaltung, wenn sie gespeichert ist. Vorher sieht sie niemand, auch nicht im Verlauf
+  oder als letzte Nachricht. So kann ihre ID nach einem Absturz nie eine andere Nachricht bezeichnen, die schon jemand kennt.
+- Limits (`LimitService`): Der Founder ändert sie im laufenden Betrieb, jedes nur in einem festen Bereich. In
+  `settings_global` steht nur, was vom Standard abweicht; Werte außerhalb des Bereichs zählen als nicht gesetzt. Gezählt wird je
+  Konto über alle Verbindungen. Ein abgelehntes `error` sagt mit `retryAfter` (ms), wann es wieder geht.
+- Löschung (`DeletionService`): Ist sie fällig, enden die Verbindungen, das Konto verschwindet aus dem Speicher und mit dem
+  nächsten Schreibvorgang in einer Transaktion samt Auftrag aus der Datenbank. Nach einem Absturz läuft der Auftrag noch einmal.
+  Bis alles gespeichert ist, wird eine Anmeldung mit `account.deleting` abgelehnt.
 - Die Spielansicht ist versionsunabhängig (`lumora-core`, `dev.lumora.core.social.SocialView`). Sie zeichnet mit der
   `HudGraphics`-Schicht der Lumora-API. Pro Minecraft-Version gibt es nur einen kleinen Adapter
   (`client/mc<version>/…/gui/SocialScreen.java`).
@@ -139,7 +170,7 @@ Migrationsdateien dazu. `GET /health` antwortet mit `ok`.
   `lumora:badge` (auf 1.8.9 und 1.12.2 das Zeichen ✦). Eine Abfrage `lumora.who` für bis zu 256 Spieler (die nahen zuerst),
   höchstens alle 5 s bei Änderungen der Liste, sonst alle 30 s; nahe Spieler kommen zusätzlich als `recognized`-Push über
   `cosmetics.watch`. Beim Zeichnen nur ein Nachschlagen in einer Menge.
-- Lumora-Ränge (`dev.lumora.social.model.Rank`): Quelle ist nur `users.role` in der Datenbank. `Hub.refreshAccounts` liest sie
+- Lumora-Ränge (`dev.lumora.social.model.Rank`): Quelle ist nur `users.role` in der Datenbank. `AccountService` liest sie
   mit den Sperren alle 30 s und meldet Änderungen. Der Rang steht als `rank` im Profil (`self`, Freunde, Gruppenmitglieder), in `player.card`
   und in `recognized`, als `ranks` in den Antworten auf `lumora.who` und `cosmetics.watch`. Fremde bekommen ihn nur zusammen
   mit dem Badge. Im Spiel zeichnet ihn `Ranks` als weiteres Zeichen der Schrift `lumora:badge` (Textur aus
@@ -156,12 +187,14 @@ Protokoll (JSON-Textnachrichten, Feld `op`; Anfragen mit `rid` werden mit `ok`/`
 (`social.server.<code>`, `lumora.social.server.<code>`). Der deutsche Text daneben kommt aus
 `lumora-social-server/src/main/resources/lang/de_de.json` und ist nur für ältere Clients und unbekannte Codes da.
 `rejected` mit `retry` heißt: nur gerade nicht möglich, später selbst neu verbinden.
+`caps` nennt, was eine Seite über die erste Fassung des Protokolls hinaus kann (bisher `account`); Unbekanntes überlesen beide.
+`presence`, `msg.read` und `status.set` ohne `rid` lehnt der Server still ab, wenn es zu viele sind.
 
 | Richtung | Nachrichten |
 |---|---|
-| Anmeldung | `hello` (Protokoll, Profil) → `challenge` (Server-ID) → `login` → `welcome` (Freunde, Anfragen, Gruppen, Unterhaltungen, Einstellungen, Blockierte) oder `rejected` |
+| Anmeldung | `hello` (Protokoll, Profil, `caps`) → `challenge` (Server-ID) → `login` → `welcome` (Freunde, Anfragen, Gruppen, Unterhaltungen, Einstellungen, Blockierte, `caps`, `limits`) oder `rejected`; danach `account` |
 | Client → Server | `presence`, `status.set`, `status.get`, `cosmetics.set`, `cosmetics.watch` (Antwort auch mit `lumora`), `lumora.who`, `emote.play`, `emote.stop`, `friend.request/accept/decline/remove`, `block`, `unblock`, `settings.set`, `group.create/update/delete/add/kick/leave`, `group.role.save/delete`, `group.member.role`, `conv.mute`, `msg.send/history/read/edit/delete/search` |
-| Server → Client | `self` (eigener Rang geändert), `friends`, `requests`, `presence`, `settings`, `cosmetics`, `emote`, `recognized`, `group`, `group.removed`, `conv` (Ungelesen, Lesestand), `msg`, `msg.update`, `history`, `notice` |
+| Server → Client | `self` (eigener Rang geändert), `account` (`deletion` mit `requested` und `due` oder `null`, `mutedUntil`: 0 = nicht, -1 = dauerhaft), `friends`, `requests`, `presence`, `settings`, `cosmetics`, `emote`, `recognized`, `group`, `group.removed`, `conv` (Ungelesen, Lesestand), `msg`, `msg.update`, `history`, `notice` |
 
 ## 6. Tests
 
@@ -177,6 +210,8 @@ Protokoll (JSON-Textnachrichten, Feld `op`; Anfragen mit `rid` werden mit `ok`/`
   Gruppenmitglieder, vom Schema abgelehnte Zeilen und IDs nach dem Löschen einer Gruppe.
 - `HubTest`: der Server mit einer nachgestellten Mojang-Prüfung und einem Speicher, der ausfallen kann (Trennung während der
   Prüfung, Störung bei Mojang, `ok` erst nach dem Speichern, Freundeslimit), und zu jedem Code ein Text.
+- `PrivacyTest`, `LimitsTest`, `SanctionTest`, `AccountTest`: wer was sehen und tun darf in allen Kombinationen, geänderte Limits,
+  Strafen mit Ende und nach einem Neustart, Export und Löschung (auch mit Neustart mittendrin).
 - Im Spiel: `.t/social-smoke.sh` startet einen Testserver mit Bots. Der Smoke-Test jeder Version schickt eine
   Freundschaftsanfrage, öffnet den Gruppenchat, sendet eine Nachricht und prüft Zustellung und Antwort
   (Ergebnis `social` im Smoke-Bericht).

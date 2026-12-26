@@ -7,17 +7,19 @@
     /** `fixed`: owner and member role, their rights cannot change. */
     | { kind: "role"; title: string; value: RoleFields; fixed: boolean; action: string; save: (v: RoleFields) => Promise<unknown> }
     | { kind: "pick"; title: string; friends: Friend[]; pick: (f: Friend) => Promise<unknown> }
-    | { kind: "confirm"; title: string; text: string; action: string; run: () => void };
+    | { kind: "confirm"; title: string; text: string; action: string; run: () => void }
+    /** Confirmed by typing the own name. */
+    | { kind: "deleteAccount"; title: string; name: string; action: string; run: (typed: string) => Promise<unknown> };
 </script>
 
 <script lang="ts">
   // Dialogs of the Social page (SocialDialogs.java): add a friend, create or edit a group or role, choose a friend,
-  // confirm. Enter confirms, Escape cancels; the dialog stays open with the server's reason when an action fails.
+  // confirm, delete the own account. Enter confirms, Escape cancels; the dialog stays open with the server's reason when
+  // an action fails. Tab stays inside, and the focus goes back to where it was.
+  import { onMount } from "svelte";
   import { t, te } from "../../lib/i18n";
   import {
     COLORS,
-    GROUP_DESCRIPTION_MAX,
-    GROUP_NAME_MAX,
     ICONS,
     presenceText,
     rgb,
@@ -42,6 +44,16 @@
   let chosen = $state.raw<Friend | null>(null);
   let error = $state("");
   let busy = $state(false);
+  let dialog: HTMLDivElement;
+  let closed = false;
+  const opener = document.activeElement;
+  const limits = social.state?.limits;
+
+  onMount(() => () => {
+    closed = true;
+    const now = document.activeElement;
+    if (opener instanceof HTMLElement && opener.isConnected && (now === document.body || dialog?.contains(now))) opener.focus();
+  });
 
   const title = $derived(form.kind === "friend" ? t("social.add_friend") : form.title);
   const action = $derived(form.kind === "friend" ? t("social.add_friend.send") : form.kind === "pick" ? t("common.add") : form.action);
@@ -69,6 +81,10 @@
         const run = form.run;
         return async () => run();
       }
+      case "deleteAccount": {
+        const run = form.run;
+        return n.toLowerCase() === form.name.toLowerCase() ? () => run(n) : t("social.account.delete.wrong_name");
+      }
     }
   }
 
@@ -81,9 +97,10 @@
     busy = true;
     try {
       await s();
-      onclose();
+      if (!closed) onclose();
     } catch (ex) {
       error = te(ex);
+      if (closed) social.say(error);
     } finally {
       busy = false;
     }
@@ -93,9 +110,21 @@
     el.focus();
     if (el instanceof HTMLInputElement) el.select();
   }
+
+  function key(e: KeyboardEvent) {
+    if (e.key === "Escape") onclose();
+    if (e.key !== "Tab") return;
+    const all = [...dialog.querySelectorAll<HTMLElement>("button, input, textarea")].filter((el) => !el.matches(":disabled"));
+    const now = document.activeElement;
+    const edge = e.shiftKey ? all[0] : all[all.length - 1];
+    if (now === edge || !dialog.contains(now)) {
+      e.preventDefault();
+      (e.shiftKey ? all[all.length - 1] : all[0])?.focus();
+    }
+  }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && onclose()} />
+<svelte:window onkeydown={key} />
 
 {#snippet look()}
   <div class="caption">{t("social.field.icon_color")}</div>
@@ -119,7 +148,7 @@
 {/snippet}
 
 <div class="backdrop" role="presentation">
-  <div class="dialog card" role="dialog" aria-modal="true" aria-label={title}>
+  <div class="dialog card" bind:this={dialog} role="dialog" aria-modal="true" aria-label={title}>
     <form onsubmit={submit}>
       <div class="title">{title}</div>
       {#if form.kind === "friend"}
@@ -128,9 +157,9 @@
         <div class="hint">{t("social.add_friend.hint")}</div>
       {:else if form.kind === "group"}
         <label class="caption" for="social-name">{t("social.field.name")}</label>
-        <input id="social-name" use:first bind:value={name} maxlength={GROUP_NAME_MAX} autocomplete="off" placeholder={t("social.group.name.placeholder")} />
+        <input id="social-name" use:first bind:value={name} maxlength={limits?.groupName} autocomplete="off" placeholder={t("social.group.name.placeholder")} />
         <label class="caption" for="social-text">{t("social.field.description")}</label>
-        <textarea id="social-text" bind:value={description} maxlength={GROUP_DESCRIPTION_MAX} rows="3"></textarea>
+        <textarea id="social-text" bind:value={description} maxlength={limits?.groupDescription} rows="3"></textarea>
         {@render look()}
       {:else if form.kind === "role"}
         <label class="caption" for="social-name">{t("social.field.name")}</label>
@@ -156,6 +185,17 @@
             {/each}
           </div>
         {/if}
+      {:else if form.kind === "deleteAccount"}
+        <div class="text">{t("social.account.delete.what")}</div>
+        <ul class="text">
+          <li>{t("social.account.delete.friends")}</li>
+          <li>{t("social.account.delete.messages")}</li>
+          <li>{t("social.account.delete.groups")}</li>
+        </ul>
+        <div class="text">{t("social.account.delete.when")}</div>
+        <div class="hint">{t("social.account.delete.stays")}</div>
+        <label class="caption" for="social-name">{t("social.account.delete.type_name", form.name)}</label>
+        <input id="social-name" use:first bind:value={name} maxlength="16" spellcheck="false" autocomplete="off" />
       {:else}
         <div class="text">{form.text}</div>
       {/if}
@@ -164,6 +204,8 @@
         <button type="button" onclick={onclose}>{t("common.cancel")}</button>
         {#if form.kind === "confirm"}
           <button type="submit" class="primary" use:first disabled={busy}>{action}</button>
+        {:else if form.kind === "deleteAccount"}
+          <button type="submit" class="danger fail" disabled={busy}>{action}</button>
         {:else}
           <button type="submit" class="primary" disabled={busy}>{action}</button>
         {/if}
@@ -223,6 +265,13 @@
     font-size: 13.5px;
     line-height: 1.45;
     overflow-wrap: anywhere;
+  }
+  ul {
+    margin: 0;
+    padding-left: 20px;
+  }
+  .fail {
+    color: var(--fail);
   }
   .icons {
     display: grid;

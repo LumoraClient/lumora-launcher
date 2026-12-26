@@ -19,20 +19,33 @@ import java.sql.Types;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 /**
- * PostgreSQL storage (see {@code db/V*.sql}). The server keeps working on its in-memory {@link State}; {@link #save}
- * compares it with what was written last and writes only the rows that changed, all in one transaction together with
- * the queued new, edited and deleted messages. If the database is unreachable, nothing is lost: the transaction is rolled
- * back, the queue stays and the next save (one second later) tries again on a fresh connection.
+ * PostgreSQL storage (see {@code db/V*.sql}). The server keeps working on its in-memory {@link State}, which notes what
+ * changed. Only those accounts and groups are read, compared with what was written last, and the rows that differ are
+ * written in one transaction together with the queued new, edited and deleted messages. If the database is unreachable,
+ * nothing is lost: the transaction is rolled back, the queue and the notes stay and the next save (one second later)
+ * tries again on a fresh connection.
+ *
+ * <p>A change nobody noted would only be missing after a restart. So every entry is compared with what was written about
+ * every ten minutes, a small part at a time ({@link #checkNext}), and all of them when the server stops. What is found
+ * that way is written, and the log says that a note was missing.
+ *
+ * <p>Only one server may work on a database, see {@link #claim}. Commands of the administrator only change roles, bans and
+ * tokens and run next to it.
  *
  * <p>Connection settings come from the environment (never from the code): {@code LUMORA_DB_URL}
  * ({@code jdbc:postgresql://host/db}), {@code LUMORA_DB_USER}, {@code LUMORA_DB_PASSWORD}.
@@ -40,17 +53,38 @@ import java.util.Set;
 final class PgStore implements Persistence {
     /** Migrations in order; each runs once, inside a transaction. */
     private static final String[] MIGRATIONS = {"V1__init.sql", "V2__releases.sql", "V3__launcher.sql", "V4__addons.sql",
-            "V5__message_ids.sql"};
+            "V5__message_ids.sql", "V6__foundation.sql"};
+    /** Parts of a full comparison; the hub asks for one every ten seconds. */
+    private static final int CHECKS = 60;
+    /** Exports read a lot, each on a connection of its own. */
+    private static final int EXPORTS = 2;
     /** How long a nonce is recognised after a restart. */
     private static final long NONCES_MS = 7L * 24 * 3600 * 1000;
     /** Audit entries kept in memory while the database cannot be reached; the oldest go first. */
     private static final int AUDITS_MAX = 10_000;
 
+    /** The key of the lock a running server holds ("lumora" in ASCII); locks are separate for each database. */
+    private static final long SERVER_LOCK = 0x6c756d6f7261L;
+    /** How long a new server waits for the old one to save and end (shortened by tests). */
+    static long lockWaitMs = 30_000;
+    /** How often a write checks that the lock is still held (shortened by tests). */
+    static long lockCheckMs = 5_000;
+
     private final String url;
     private final Properties props;
     private Connection db;
-    /** Rows as written by the last successful save, per table: key -> values. */
-    private Map<String, Map<String, List<Object>>> written = new HashMap<>();
+    /** Holds the lock of the server as long as it is open; null while this is no running server. */
+    private Connection guard;
+    /** The number of this start in the database; 0 if this is no running server. */
+    private long start;
+    private long guardChecked;
+
+    /** @param key "a|b" for composite keys */
+    record Row(String table, String key) {
+    }
+
+    /** Rows as written last, for each part of the state: the values in SQL order. */
+    private final Map<State.Key, Map<Row, List<Object>>> written = new HashMap<>();
     /** Conversations known to exist in the database. */
     private final Set<String> conversations = new HashSet<>();
     private long writtenNextId;
@@ -63,11 +97,49 @@ final class PgStore implements Persistence {
         final List<NewMessage> inserts = new ArrayList<>();
         final Map<Long, ChatMessage> updates = new LinkedHashMap<>();
         final Set<String> convDeletes = new HashSet<>();
+        final Set<String> accountDeletes = new HashSet<>();
         final List<Object[]> audits = new ArrayList<>();
+
+        boolean isEmpty() {
+            return inserts.isEmpty() && updates.isEmpty() && convDeletes.isEmpty() && accountDeletes.isEmpty() && audits.isEmpty();
+        }
+    }
+
+    /**
+     * Parts of the state as they are to be written.
+     *
+     * @param noted those that were noted as changed; the others are only compared
+     * @param whole all there are: what else was written is gone
+     */
+    private record Changes(Map<State.Key, Map<Row, List<Object>>> now, Set<State.Key> noted, boolean whole) {
+    }
+
+    /** What differs from the last write, by table. */
+    private static final class Diff {
+        final Map<String, Map<String, List<Object>>> upserts = new HashMap<>();
+        final Map<String, Set<String>> deletes = new HashMap<>();
+        /** Players with a name they did not have before. */
+        final Map<String, String> names = new LinkedHashMap<>();
+        int rows;
     }
 
     private final Object lock = new Object();
     private Queue queue = new Queue();
+    /** What could not be written, guarded by {@link #lock}. */
+    private final Set<State.Key> retry = new HashSet<>();
+
+    // the running comparison, guarded by the hub's lock
+    private Iterator<String> round = Collections.emptyIterator();
+    private int perCheck;
+    private final Set<State.Key> toCheck = new HashSet<>();
+    /** Accounts and groups in {@link #written} when the last round ended: finds what is gone from the state. */
+    private volatile Set<String> known = Set.of();
+    private volatile boolean roundOver;
+
+    private final Semaphore exports = new Semaphore(EXPORTS);
+    /** Counts for the tests: parts of the state that were read, rows that were written or deleted. */
+    volatile long partsRead;
+    volatile long rowsWritten;
 
     PgStore(String url, String user, String password) throws IOException {
         this.url = Objects.requireNonNull(url, "database URL");
@@ -184,10 +256,93 @@ final class PgStore implements Persistence {
         }
     }
 
+    // ---------------------------------------------------------------- one server at a time
+
+    /**
+     * Makes this the only server on the database: two would give the same message ids and confirm messages the other's
+     * stand in the way of. A lock on a connection of its own shows that a server is running. Connections can break, so every
+     * write also checks in its transaction that no other server has started since ({@link #checkOwner}).
+     */
+    synchronized void claim() throws IOException {
+        if (start != 0) {
+            return;
+        }
+        try {
+            long end = System.currentTimeMillis() + lockWaitMs;
+            boolean told = false;
+            while (!lock()) {
+                if (System.currentTimeMillis() >= end) {
+                    throw new IOException("Another Lumora server is running on this database. Stop it first.");
+                }
+                if (!told) {
+                    Log.info("Another server is still using the database, waiting for its end");
+                    told = true;
+                }
+                Thread.sleep(200);
+            }
+            start = transaction(c -> query(c, "INSERT INTO counters (name, value) VALUES ('server_start', 1) ON CONFLICT (name) "
+                    + "DO UPDATE SET value = counters.value + 1 RETURNING value", rs -> rs.getLong(1))).get(0);
+        } catch (SQLException e) {
+            closeGuard();
+            throw new IOException("Database: " + e.getMessage(), e);
+        } catch (InterruptedException e) {
+            closeGuard();
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted", e);
+        } catch (IOException e) {
+            closeGuard();
+            throw e;
+        }
+    }
+
+    /** Takes the lock on a connection that stays open; false if another server has it. */
+    private boolean lock() throws SQLException {
+        if (guard == null) {
+            guard = DriverManager.getConnection(url, props);
+        }
+        return query(guard, "SELECT pg_try_advisory_lock(?)", rs -> rs.getBoolean(1), SERVER_LOCK).get(0);
+    }
+
+    /**
+     * Refuses to write if another server has started on the database, or if the lock is lost and cannot be taken again. The
+     * number of the start is locked until the commit, so a new server cannot start in the middle of a write either.
+     */
+    private void checkOwner(Connection c) throws SQLException {
+        if (start == 0) {
+            return; // a command or an import
+        }
+        if (System.currentTimeMillis() - guardChecked >= lockCheckMs) {
+            if (guard == null || !guard.isValid(3)) {
+                closeGuard();
+                if (!lock()) {
+                    closeGuard(); // the next write tries again
+                    throw new SQLException("Another Lumora server runs on this database, nothing is written any more");
+                }
+                Log.info("The database connection that marks the running server was lost and is back");
+            }
+            guardChecked = System.currentTimeMillis();
+        }
+        if (query(c, "SELECT value FROM counters WHERE name = 'server_start' AND value = ? FOR SHARE", rs -> 1, start).isEmpty()) {
+            throw new SQLException("Another Lumora server has started on this database, nothing is written any more");
+        }
+    }
+
+    private void closeGuard() {
+        if (guard != null) {
+            try {
+                guard.close();
+            } catch (SQLException ignored) {
+                // already broken
+            }
+            guard = null;
+        }
+    }
+
     // ---------------------------------------------------------------- load
 
     @Override
     public synchronized State load() throws IOException {
+        claim();
         try {
             Connection c = connection();
             State s = new State();
@@ -273,10 +428,10 @@ final class PgStore implements Persistence {
                         s.nextMessageId = Math.max(1, rs.getLong(1));
                     }
                 }
-                try (ResultSet rs = st.executeQuery("SELECT sender, nonce, id FROM messages WHERE nonce IS NOT NULL AND sent_at > "
+                try (ResultSet rs = st.executeQuery("SELECT sender, conv, nonce, id FROM messages WHERE nonce IS NOT NULL AND sent_at > "
                         + (System.currentTimeMillis() - NONCES_MS) + " ORDER BY id")) {
                     while (rs.next()) {
-                        s.nonce(rs.getString(1).strip(), rs.getString(2), rs.getLong(3));
+                        s.nonce(rs.getString(1).strip(), rs.getString(2), rs.getString(3), rs.getLong(4));
                     }
                 }
             }
@@ -287,15 +442,15 @@ final class PgStore implements Persistence {
                 ps.setInt(1, Rules.HISTORY_KEPT);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        long edited = rs.getLong(6);
-                        ChatMessage m = new ChatMessage(rs.getLong(1), rs.getString(2), rs.getString(3).strip(), rs.getString(4),
-                                rs.getLong(5), rs.wasNull() ? 0 : edited, rs.getBoolean(7));
+                        ChatMessage m = message(rs);
                         s.messages.computeIfAbsent(m.conv, k -> new ArrayDeque<>()).addLast(m);
                     }
                 }
             }
             c.commit();
-            written = snapshot(s);
+            written.clear();
+            written.putAll(snapshot(s));
+            known = ids(written.keySet());
             return s;
         } catch (SQLException e) {
             rollbackQuietly();
@@ -339,8 +494,22 @@ final class PgStore implements Persistence {
                     banned.add(uuid);
                 }
             }
+            Map<String, Deletion> deletions = new HashMap<>();
+            try (ResultSet r = st.executeQuery("SELECT uuid, requested, due FROM deletion_jobs")) {
+                while (r.next()) {
+                    deletions.put(r.getString(1).strip(), new Deletion(r.getLong(2), r.getLong(3)));
+                }
+            }
+            Map<String, Long> settings = new HashMap<>();
+            try (ResultSet r = st.executeQuery("SELECT key, value FROM settings_global")) {
+                while (r.next()) {
+                    settings.put(r.getString(1), r.getLong(2));
+                }
+            }
+            List<Sanction> sanctions = query(db, SANCTIONS + "WHERE lifted IS NULL AND (expires IS NULL OR expires > ?)",
+                    PgStore::sanction, System.currentTimeMillis());
             db.commit();
-            return new Accounts(ranks, banned);
+            return new Accounts(ranks, banned, sanctions, deletions, settings);
         } catch (SQLException e) {
             rollbackQuietly();
             throw new IOException(e.getMessage(), e);
@@ -358,6 +527,148 @@ final class PgStore implements Persistence {
             rollbackQuietly();
             throw new IOException(e.getMessage(), e);
         }
+    }
+
+    // ---------------------------------------------------------------- administration, written at once
+
+    private static final String SANCTION = "id, uuid, kind, reason, issued_by, issued, expires, lifted, lifted_by";
+    private static final String SANCTIONS = "SELECT " + SANCTION + " FROM account_sanctions ";
+
+    private static Sanction sanction(ResultSet rs) throws SQLException {
+        return new Sanction(rs.getLong(1), rs.getString(2).strip(), rs.getString(3), rs.getString(4), strip(rs.getString(5)),
+                rs.getLong(6), rs.getLong(7), rs.getLong(8), strip(rs.getString(9)));
+    }
+
+    private static String strip(String uuid) {
+        return uuid == null ? null : uuid.strip();
+    }
+
+    private interface Work<T> {
+        T run(Connection c) throws SQLException;
+    }
+
+    private synchronized <T> T transaction(Work<T> work) throws IOException {
+        try {
+            Connection c = connection();
+            checkOwner(c);
+            T result = work.run(c);
+            c.commit();
+            return result;
+        } catch (SQLException e) {
+            rollbackQuietly();
+            throw new IOException("Database: " + e.getMessage(), e);
+        } catch (RuntimeException e) {
+            rollbackQuietly();
+            throw e;
+        }
+    }
+
+    private interface Read<T> {
+        T row(ResultSet rs) throws SQLException;
+    }
+
+    private static <T> List<T> query(Connection c, String sql, Read<T> read, Object... args) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            for (int i = 0; i < args.length; i++) {
+                set(ps, i + 1, args[i]);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                List<T> l = new ArrayList<>();
+                while (rs.next()) {
+                    l.add(read.row(rs));
+                }
+                return l;
+            }
+        }
+    }
+
+    private static int update(Connection c, String sql, Object... args) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            for (int i = 0; i < args.length; i++) {
+                set(ps, i + 1, args[i]);
+            }
+            return ps.executeUpdate();
+        }
+    }
+
+    @Override
+    public void saveSetting(String key, Long value, String by) throws IOException {
+        transaction(c -> value == null ? update(c, "DELETE FROM settings_global WHERE key = ?", key)
+                : update(c, "INSERT INTO settings_global (key, value, changed_by, changed) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE "
+                        + "SET value = EXCLUDED.value, changed_by = EXCLUDED.changed_by, changed = EXCLUDED.changed",
+                key, value, by, System.currentTimeMillis()));
+    }
+
+    @Override
+    public Sanction addSanction(Sanction s) throws IOException {
+        return transaction(c -> query(c, "INSERT INTO account_sanctions (uuid, kind, reason, issued_by, issued, expires) "
+                        + "VALUES (?, ?, ?, ?, ?, NULLIF(?, 0)) RETURNING " + SANCTION,
+                PgStore::sanction, s.uuid(), s.kind(), s.reason(), s.by(), s.issued(), s.expires())).get(0);
+    }
+
+    @Override
+    public boolean liftSanction(long id, String by, long at) throws IOException {
+        return transaction(c -> update(c, "UPDATE account_sanctions SET lifted = ?, lifted_by = ? WHERE id = ? AND lifted IS NULL "
+                + "AND (expires IS NULL OR expires > ?)", at, by, id, at)) == 1;
+    }
+
+    @Override
+    public List<Sanction> sanctions(String uuid) throws IOException {
+        return transaction(c -> query(c, SANCTIONS + "WHERE uuid = ? ORDER BY issued DESC, id DESC", PgStore::sanction, uuid));
+    }
+
+    @Override
+    public void addDeletion(String uuid, Deletion d) throws IOException {
+        transaction(c -> update(c, "INSERT INTO deletion_jobs (uuid, requested, due) VALUES (?, ?, ?) ON CONFLICT (uuid) DO NOTHING",
+                uuid, d.requested(), d.due()));
+    }
+
+    @Override
+    public void removeDeletion(String uuid) throws IOException {
+        transaction(c -> update(c, "DELETE FROM deletion_jobs WHERE uuid = ?", uuid));
+    }
+
+    /** What is left once a punishment is over; {@code ?} is the time. */
+    private static final String OVER = "(kind = 'warning' OR lifted IS NOT NULL OR expires <= ?)";
+
+    @Override
+    public void forgetSanctions() throws IOException {
+        transaction(c -> update(c, "DELETE FROM account_sanctions s WHERE " + OVER
+                + " AND NOT EXISTS (SELECT 1 FROM users u WHERE u.uuid = s.uuid)", System.currentTimeMillis()));
+    }
+
+    @Override
+    public Stored stored(String uuid) throws IOException {
+        try {
+            if (!exports.tryAcquire(10, TimeUnit.SECONDS)) {
+                throw new IOException("Too many exports at once");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted", e);
+        }
+        try (Connection c = DriverManager.getConnection(url, props)) {
+            c.setReadOnly(true);
+            c.setAutoCommit(false);
+            Map<String, Long> names = new LinkedHashMap<>();
+            query(c, "SELECT name, first_seen FROM minecraft_accounts WHERE uuid = ? ORDER BY first_seen",
+                    rs -> names.put(rs.getString(1), rs.getLong(2)), uuid);
+            List<ChatMessage> messages = query(c, "SELECT id, conv, sender, body, sent_at, edited_at, deleted FROM messages "
+                    + "WHERE sender = ? ORDER BY id", PgStore::message, uuid);
+            List<Audit> audits = query(c, "SELECT at, action, target, detail FROM audit_logs WHERE actor = ? ORDER BY id",
+                    rs -> new Audit(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4)), uuid);
+            c.commit();
+            return new Stored(names, messages, audits);
+        } catch (SQLException e) {
+            throw new IOException("Database: " + e.getMessage(), e);
+        } finally {
+            exports.release();
+        }
+    }
+
+    private static ChatMessage message(ResultSet rs) throws SQLException {
+        return new ChatMessage(rs.getLong(1), rs.getString(2), rs.getString(3).strip(), rs.getString(4), rs.getLong(5),
+                rs.getLong(6), rs.getBoolean(7));
     }
 
     // ---------------------------------------------------------------- save
@@ -392,17 +703,69 @@ final class PgStore implements Persistence {
     }
 
     @Override
+    public void deleteAccount(String uuid) {
+        synchronized (lock) {
+            queue.inserts.removeIf(m -> m.message.sender.equals(uuid));
+            queue.updates.values().removeIf(m -> m.sender.equals(uuid));
+            queue.accountDeletes.add(uuid);
+        }
+    }
+
+    @Override
     public Write prepare(State s) {
-        Map<String, Map<String, List<Object>>> now = snapshot(s);
-        long nextId = s.nextMessageId;
+        Set<State.Key> noted = takeNoted(s);
+        Map<State.Key, Map<Row, List<Object>>> now = new LinkedHashMap<>();
+        noted.forEach(k -> now.put(k, rows(s, k)));
+        toCheck.forEach(k -> now.computeIfAbsent(k, x -> rows(s, x)));
+        toCheck.clear();
+        return write(new Changes(now, noted, false), s.nextMessageId);
+    }
+
+    @Override
+    public Write prepareAll(State s) {
+        // a state nobody worked with yet (an import) has nothing noted and misses nothing
+        Map<State.Key, Map<Row, List<Object>>> now = snapshot(s);
+        Set<State.Key> noted = takeNoted(s);
+        if (s.changes == 0) {
+            noted.addAll(now.keySet());
+        }
+        return write(new Changes(now, noted, true), s.nextMessageId);
+    }
+
+    private Write write(Changes changes, long nextId) {
+        partsRead += changes.now.size();
         Queue q = takeQueue();
-        return () -> write(now, q, nextId);
+        return () -> write(changes, q, nextId);
     }
 
     @Override
     public Write prepareMessages(long nextMessageId) {
-        Queue q = takeQueue();
-        return () -> write(null, q, nextMessageId);
+        return write(new Changes(Map.of(), Set.of(), false), nextMessageId);
+    }
+
+    @Override
+    public boolean checkNext(State s) {
+        if (!round.hasNext()) {
+            Set<String> ids = new LinkedHashSet<>(known); // what was written and is gone from the state
+            ids.addAll(s.users.keySet());
+            ids.addAll(s.groups.keySet());
+            perCheck = ids.size() / CHECKS + 1;
+            round = ids.iterator();
+        }
+        for (int i = 0; i < perCheck && round.hasNext(); i++) {
+            toCheck.addAll(keys(round.next()));
+        }
+        roundOver |= !round.hasNext();
+        return !toCheck.isEmpty();
+    }
+
+    private Set<State.Key> takeNoted(State s) {
+        Set<State.Key> noted = s.takeChanged();
+        synchronized (lock) {
+            noted.addAll(retry);
+            retry.clear();
+        }
+        return noted;
     }
 
     private Queue takeQueue() {
@@ -413,12 +776,14 @@ final class PgStore implements Persistence {
         }
     }
 
-    /** Puts back what could not be written, before what was queued since. */
-    private void putBack(Queue q) {
+    /** Puts back what could not be written, before what was queued since. The state is read again, as it is by then. */
+    private void putBack(Changes changes, Queue q) {
         synchronized (lock) {
+            retry.addAll(changes.noted);
             q.inserts.addAll(queue.inserts);
             q.updates.putAll(queue.updates);
             q.convDeletes.addAll(queue.convDeletes);
+            q.accountDeletes.addAll(queue.accountDeletes);
             q.audits.addAll(queue.audits);
             if (q.audits.size() > AUDITS_MAX) {
                 q.audits.subList(0, q.audits.size() - AUDITS_MAX).clear();
@@ -430,29 +795,106 @@ final class PgStore implements Persistence {
     /**
      * Writes in one transaction. If the database refuses a row, everything is written again row by row and only that row
      * is left out: one bad row must not keep the data of all other players from being saved.
-     *
-     * @param now the rows of the state, null for messages only
      */
-    private synchronized Set<Long> write(Map<String, Map<String, List<Object>>> now, Queue q, long nextId) throws IOException {
+    private synchronized Set<Long> write(Changes changes, Queue q, long nextId) throws IOException {
         try {
-            try {
-                return write(now, q, nextId, false);
-            } catch (SQLException e) {
-                rollbackQuietly();
-                if (!refusedRow(e)) {
-                    throw e;
+            Diff d = diff(changes);
+            Set<Long> refused = Set.of();
+            if (d.rows > 0 || !q.isEmpty() || nextId != writtenNextId) {
+                try {
+                    refused = write(d, q, nextId, false);
+                } catch (SQLException e) {
+                    rollbackQuietly();
+                    if (!refusedRow(e)) {
+                        throw e;
+                    }
+                    refused = write(d, q, nextId, true);
                 }
-                return write(now, q, nextId, true);
             }
+            remember(changes, q);
+            return refused;
         } catch (SQLException e) {
             rollbackQuietly();
-            putBack(q);
+            putBack(changes, q);
             throw new IOException("Database: " + e.getMessage(), e);
         } catch (RuntimeException e) {
             rollbackQuietly();
-            putBack(q);
+            putBack(changes, q);
             throw e;
         }
+    }
+
+    private Diff diff(Changes changes) {
+        Diff d = new Diff();
+        int missed = 0;
+        for (Map.Entry<State.Key, Map<Row, List<Object>>> e : changes.now.entrySet()) {
+            missed += diff(d, written.getOrDefault(e.getKey(), Map.of()), e.getValue()) && !changes.noted.contains(e.getKey()) ? 1 : 0;
+        }
+        if (changes.whole) {
+            for (Map.Entry<State.Key, Map<Row, List<Object>>> e : written.entrySet()) {
+                if (!changes.now.containsKey(e.getKey())) {
+                    missed += diff(d, e.getValue(), Map.of()) && !changes.noted.contains(e.getKey()) ? 1 : 0;
+                }
+            }
+        }
+        if (missed > 0) {
+            Log.warn("Changes of " + missed + " entries were not noted and are saved only now. This is a bug.");
+        }
+        rowsWritten += d.rows;
+        return d;
+    }
+
+    /** Adds what differs; false if nothing does. */
+    private static boolean diff(Diff d, Map<Row, List<Object>> before, Map<Row, List<Object>> after) {
+        int rows = d.rows;
+        for (Map.Entry<Row, List<Object>> e : after.entrySet()) {
+            Row r = e.getKey();
+            List<Object> old = before.get(r);
+            if (e.getValue().equals(old)) {
+                continue;
+            }
+            d.upserts.computeIfAbsent(r.table, k -> new LinkedHashMap<>()).put(r.key, e.getValue());
+            d.rows++;
+            if (r.table.equals("users") && (old == null || !old.get(0).equals(e.getValue().get(0)))) {
+                d.names.put(r.key, (String) e.getValue().get(0));
+            }
+        }
+        for (Row r : before.keySet()) {
+            // an account goes only with deleteAccount
+            if (!after.containsKey(r) && !r.table.equals("users")) {
+                d.deletes.computeIfAbsent(r.table, k -> new LinkedHashSet<>()).add(r.key);
+                d.rows++;
+            }
+        }
+        return d.rows > rows;
+    }
+
+    /** After the commit. A refused row counts as written: it is tried again when it changes, not every second. */
+    private void remember(Changes changes, Queue q) {
+        if (changes.whole) {
+            written.clear();
+        }
+        changes.now.forEach((k, rows) -> {
+            if (rows.isEmpty()) {
+                written.remove(k);
+            } else {
+                written.put(k, rows);
+            }
+        });
+        for (String uuid : q.accountDeletes) {
+            written.keySet().removeAll(keys(uuid));
+            conversations.removeIf(conv -> Conv.involves(conv, uuid));
+        }
+        if (roundOver) {
+            roundOver = false;
+            known = ids(written.keySet());
+        }
+    }
+
+    private static Set<String> ids(Set<State.Key> keys) {
+        Set<String> ids = new LinkedHashSet<>();
+        keys.forEach(k -> ids.add(k.id()));
+        return ids;
     }
 
     /** Whether the statement itself was refused (bad data, constraint) and not the connection or the server. */
@@ -511,64 +953,58 @@ final class PgStore implements Persistence {
         }
     }
 
-    private Set<Long> write(Map<String, Map<String, List<Object>>> now, Queue q, long nextId, boolean single) throws SQLException {
+    private Set<Long> write(Diff d, Queue q, long nextId, boolean single) throws SQLException {
         Connection c = connection();
+        checkOwner(c);
         Set<Long> refused = new HashSet<>();
         Set<String> newConvs = new HashSet<>();
         for (NewMessage m : q.inserts) {
-            if (!conversations.contains(m.message.conv)) {
-                newConvs.add(m.message.conv);
+            newConvs.add(m.message.conv);
+        }
+        for (String key : d.upserts.getOrDefault("convMembers", Map.of()).keySet()) {
+            String conv = key.substring(0, key.lastIndexOf('|'));
+            if (!q.convDeletes.contains(conv)) {
+                newConvs.add(conv);
             }
         }
-        if (now != null) {
-            // parents first: players, groups, conversations
-            upsert(c, now, single, "users", "INSERT INTO users (uuid, name, first_seen, last_seen) VALUES (?, ?, ?, ?) "
-                    + "ON CONFLICT (uuid) DO UPDATE SET name = EXCLUDED.name, first_seen = EXCLUDED.first_seen, "
-                    + "last_seen = EXCLUDED.last_seen", 1);
-            insertNames(c, now, single);
-            upsert(c, now, single, "groups", "INSERT INTO user_groups (id, name, description, icon, color, owner, created) VALUES "
-                    + "(?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = "
-                    + "EXCLUDED.description, icon = EXCLUDED.icon, color = EXCLUDED.color, owner = EXCLUDED.owner", 1);
-            for (String conv : now.getOrDefault("convs", Map.of()).keySet()) {
-                if (!conversations.contains(conv) && !q.convDeletes.contains(conv)) {
-                    newConvs.add(conv);
-                }
-            }
-            insertConversations(c, newConvs, single);
-            // children: delete what is gone, then write what changed
-            delete(c, now, single, "friendships", "DELETE FROM friendships WHERE user_a = ? AND user_b = ?", 2);
-            delete(c, now, single, "requests", "DELETE FROM friend_requests WHERE from_uuid = ? AND to_uuid = ?", 2);
-            delete(c, now, single, "blocks", "DELETE FROM blocked_users WHERE blocker = ? AND blocked = ?", 2);
-            delete(c, now, single, "roles", "DELETE FROM group_roles WHERE group_id = ? AND role_id = ?", 2);
-            delete(c, now, single, "members", "DELETE FROM group_members WHERE group_id = ? AND uuid = ?", 2);
-            delete(c, now, single, "convMembers", "DELETE FROM conversation_members WHERE conv = ? AND uuid = ?", 2);
-            delete(c, now, single, "settings", "DELETE FROM user_settings WHERE uuid = ?", 1);
-            upsert(c, now, single, "friendships", "INSERT INTO friendships (user_a, user_b, since) VALUES (?, ?, ?) "
-                    + "ON CONFLICT (user_a, user_b) DO UPDATE SET since = EXCLUDED.since", 2);
-            upsert(c, now, single, "requests", "INSERT INTO friend_requests (from_uuid, to_uuid, created) VALUES (?, ?, ?) "
-                    + "ON CONFLICT (from_uuid, to_uuid) DO UPDATE SET created = EXCLUDED.created", 2);
-            upsert(c, now, single, "blocks", "INSERT INTO blocked_users (blocker, blocked, created) VALUES (?, ?, ?) "
-                    + "ON CONFLICT (blocker, blocked) DO UPDATE SET created = EXCLUDED.created", 2);
-            upsert(c, now, single, "roles", "INSERT INTO group_roles (group_id, role_id, name, icon, color, manage, position) VALUES "
-                    + "(?, ?, ?, ?, ?, ?, ?) ON CONFLICT (group_id, role_id) DO UPDATE SET name = EXCLUDED.name, icon = "
-                    + "EXCLUDED.icon, color = EXCLUDED.color, manage = EXCLUDED.manage, position = EXCLUDED.position", 2);
-            upsert(c, now, single, "members", "INSERT INTO group_members (group_id, uuid, role, joined, position) VALUES (?, ?, ?, ?, ?) "
-                    + "ON CONFLICT (group_id, uuid) DO UPDATE SET role = EXCLUDED.role, joined = EXCLUDED.joined, "
-                    + "position = EXCLUDED.position", 2);
-            upsert(c, now, single, "convMembers", "INSERT INTO conversation_members (conv, uuid, last_read, muted) VALUES (?, ?, ?, ?) "
-                    + "ON CONFLICT (conv, uuid) DO UPDATE SET last_read = EXCLUDED.last_read, muted = EXCLUDED.muted", 2);
-            upsert(c, now, single, "settings", "INSERT INTO user_settings (uuid, request_policy, presence_mode, updated, show_badge) VALUES "
-                    + "(?, ?, ?, ?, ?) ON CONFLICT (uuid) DO UPDATE SET request_policy = EXCLUDED.request_policy, "
-                    + "presence_mode = EXCLUDED.presence_mode, updated = EXCLUDED.updated, show_badge = EXCLUDED.show_badge", 1);
-        } else {
-            insertConversations(c, newConvs, single);
-        }
+        newConvs.removeAll(conversations);
+        // parents first: players, groups, conversations
+        upsert(c, d, single, "users", "INSERT INTO users (uuid, name, first_seen, last_seen) VALUES (?, ?, ?, ?) "
+                + "ON CONFLICT (uuid) DO UPDATE SET name = EXCLUDED.name, first_seen = EXCLUDED.first_seen, "
+                + "last_seen = EXCLUDED.last_seen", 1);
+        insertNames(c, d.names, single);
+        upsert(c, d, single, "groups", "INSERT INTO user_groups (id, name, description, icon, color, owner, created) VALUES "
+                + "(?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = "
+                + "EXCLUDED.description, icon = EXCLUDED.icon, color = EXCLUDED.color, owner = EXCLUDED.owner", 1);
+        insertConversations(c, newConvs, single);
+        // children: delete what is gone, then write what changed
+        delete(c, d, single, "friendships", "DELETE FROM friendships WHERE user_a = ? AND user_b = ?", 2);
+        delete(c, d, single, "requests", "DELETE FROM friend_requests WHERE from_uuid = ? AND to_uuid = ?", 2);
+        delete(c, d, single, "blocks", "DELETE FROM blocked_users WHERE blocker = ? AND blocked = ?", 2);
+        delete(c, d, single, "roles", "DELETE FROM group_roles WHERE group_id = ? AND role_id = ?", 2);
+        delete(c, d, single, "members", "DELETE FROM group_members WHERE group_id = ? AND uuid = ?", 2);
+        delete(c, d, single, "convMembers", "DELETE FROM conversation_members WHERE conv = ? AND uuid = ?", 2);
+        delete(c, d, single, "settings", "DELETE FROM user_settings WHERE uuid = ?", 1);
+        upsert(c, d, single, "friendships", "INSERT INTO friendships (user_a, user_b, since) VALUES (?, ?, ?) "
+                + "ON CONFLICT (user_a, user_b) DO UPDATE SET since = EXCLUDED.since", 2);
+        upsert(c, d, single, "requests", "INSERT INTO friend_requests (from_uuid, to_uuid, created) VALUES (?, ?, ?) "
+                + "ON CONFLICT (from_uuid, to_uuid) DO UPDATE SET created = EXCLUDED.created", 2);
+        upsert(c, d, single, "blocks", "INSERT INTO blocked_users (blocker, blocked, created) VALUES (?, ?, ?) "
+                + "ON CONFLICT (blocker, blocked) DO UPDATE SET created = EXCLUDED.created", 2);
+        upsert(c, d, single, "roles", "INSERT INTO group_roles (group_id, role_id, name, icon, color, manage, position) VALUES "
+                + "(?, ?, ?, ?, ?, ?, ?) ON CONFLICT (group_id, role_id) DO UPDATE SET name = EXCLUDED.name, icon = "
+                + "EXCLUDED.icon, color = EXCLUDED.color, manage = EXCLUDED.manage, position = EXCLUDED.position", 2);
+        upsert(c, d, single, "members", "INSERT INTO group_members (group_id, uuid, role, joined, position) VALUES (?, ?, ?, ?, ?) "
+                + "ON CONFLICT (group_id, uuid) DO UPDATE SET role = EXCLUDED.role, joined = EXCLUDED.joined, "
+                + "position = EXCLUDED.position", 2);
+        upsert(c, d, single, "convMembers", "INSERT INTO conversation_members (conv, uuid, last_read, muted) VALUES (?, ?, ?, ?) "
+                + "ON CONFLICT (conv, uuid) DO UPDATE SET last_read = EXCLUDED.last_read, muted = EXCLUDED.muted", 2);
+        upsert(c, d, single, "settings", "INSERT INTO user_settings (uuid, request_policy, presence_mode, updated, show_badge) VALUES "
+                + "(?, ?, ?, ?, ?) ON CONFLICT (uuid) DO UPDATE SET request_policy = EXCLUDED.request_policy, "
+                + "presence_mode = EXCLUDED.presence_mode, updated = EXCLUDED.updated, show_badge = EXCLUDED.show_badge", 1);
         writeMessages(c, q, refused, single);
         if (nextId != writtenNextId) {
-            try (PreparedStatement ps = c.prepareStatement("UPDATE counters SET value = ? WHERE name = 'next_message_id'")) {
-                ps.setLong(1, nextId);
-                ps.executeUpdate();
-            }
+            update(c, "UPDATE counters SET value = ? WHERE name = 'next_message_id'", nextId);
         }
         if (!q.convDeletes.isEmpty()) {
             try (Rows r = new Rows(c, "conversations", "DELETE FROM conversations WHERE id = ?", single)) {
@@ -579,18 +1015,53 @@ final class PgStore implements Persistence {
                 r.send();
             }
         }
-        if (now != null) {
-            delete(c, now, single, "groups", "DELETE FROM user_groups WHERE id = ?", 1);
-        }
+        delete(c, d, single, "groups", "DELETE FROM user_groups WHERE id = ?", 1);
         writeAudits(c, q.audits, single);
-        c.commit();
-        if (now != null) {
-            written = now; // a refused row counts as written: it is tried again when it changes, not every second
+        // last: by now no group belongs to them any more, and their entries in the protocol are written
+        for (String uuid : q.accountDeletes) {
+            deleteAccount(c, uuid, single);
         }
+        c.commit();
         writtenNextId = nextId;
         conversations.addAll(newConvs);
         conversations.removeAll(q.convDeletes);
         return refused;
+    }
+
+    /** All or nothing. If the database refuses, the job stays and is tried again; the other changes are written. */
+    private static void deleteAccount(Connection c, String uuid, boolean single) throws SQLException {
+        Savepoint sp = c.setSavepoint();
+        try {
+            long now = System.currentTimeMillis();
+            // the ban of the administrator is part of the account: kept as a punishment
+            update(c, "INSERT INTO account_sanctions (uuid, kind, reason, issued) SELECT uuid, 'ban', '', ? FROM users u WHERE uuid = ? "
+                    + "AND status = 'banned' AND NOT EXISTS (SELECT 1 FROM account_sanctions s WHERE s.uuid = u.uuid AND s.kind = 'ban' "
+                    + "AND s.lifted IS NULL AND s.expires IS NULL)", now, uuid);
+            update(c, "DELETE FROM account_sanctions WHERE uuid = ? AND " + OVER, uuid, now);
+            // the acts of a moderator stay, without the name
+            update(c, "UPDATE account_sanctions SET issued_by = NULL WHERE issued_by = ?", uuid);
+            update(c, "UPDATE account_sanctions SET lifted_by = NULL WHERE lifted_by = ?", uuid);
+            update(c, "UPDATE settings_global SET changed_by = NULL WHERE changed_by = ?", uuid);
+            // the detail of a login can be the name
+            update(c, "UPDATE audit_logs SET detail = NULL WHERE actor = ? AND action = 'login'", uuid);
+            update(c, "UPDATE audit_logs SET actor = NULL WHERE actor = ?", uuid);
+            update(c, "UPDATE audit_logs SET target = NULL WHERE target = ?", uuid);
+            update(c, "DELETE FROM conversations WHERE kind = 'dm' AND (id LIKE ? OR id LIKE ?)", "dm:" + uuid + ":%", "dm:%:" + uuid);
+            // groups have a new owner by now; only if the database refused that, it is done here
+            update(c, "UPDATE user_groups g SET owner = (SELECT m.uuid FROM group_members m WHERE m.group_id = g.id AND m.uuid <> g.owner "
+                    + "ORDER BY m.position LIMIT 1) WHERE owner = ? AND EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = g.id "
+                    + "AND m.uuid <> g.owner)", uuid);
+            update(c, "DELETE FROM user_groups WHERE owner = ?", uuid);
+            // everything else refers to the account and goes with it, the job too
+            update(c, "DELETE FROM users WHERE uuid = ?", uuid);
+            c.releaseSavepoint(sp);
+        } catch (SQLException e) {
+            if (!single || !refusedRow(e)) {
+                throw e;
+            }
+            c.rollback(sp);
+            Log.warn("The database refused to delete an account (" + e.getSQLState() + "), trying again later");
+        }
     }
 
     private static void insertConversations(Connection c, Set<String> convs, boolean single) throws SQLException {
@@ -651,18 +1122,14 @@ final class PgStore implements Persistence {
     }
 
     /** Remembers every name a player was seen with (name changes). */
-    private void insertNames(Connection c, Map<String, Map<String, List<Object>>> now, boolean single) throws SQLException {
-        Map<String, List<Object>> before = written.getOrDefault("users", Map.of());
+    private static void insertNames(Connection c, Map<String, String> names, boolean single) throws SQLException {
         try (Rows r = new Rows(c, "minecraft_accounts", "INSERT INTO minecraft_accounts (uuid, name, first_seen) VALUES (?, ?, ?) "
                 + "ON CONFLICT (uuid, name) DO NOTHING", single)) {
-            for (Map.Entry<String, List<Object>> e : now.getOrDefault("users", Map.of()).entrySet()) {
-                List<Object> old = before.get(e.getKey());
-                if (old == null || !Objects.equals(old.get(0), e.getValue().get(0))) {
-                    r.ps.setString(1, e.getKey());
-                    r.ps.setString(2, (String) e.getValue().get(0));
-                    r.ps.setLong(3, System.currentTimeMillis());
-                    r.add();
-                }
+            for (Map.Entry<String, String> e : names.entrySet()) {
+                r.ps.setString(1, e.getKey());
+                r.ps.setString(2, e.getValue());
+                r.ps.setLong(3, System.currentTimeMillis());
+                r.add();
             }
             r.send();
         }
@@ -672,15 +1139,13 @@ final class PgStore implements Persistence {
      * Writes rows that are new or changed. The SQL takes the key parts first ({@code keyParts} of them, from the key
      * split at "|"), then the values.
      */
-    private void upsert(Connection c, Map<String, Map<String, List<Object>>> now, boolean single, String table, String sql,
-                        int keyParts) throws SQLException {
-        Map<String, List<Object>> before = written.getOrDefault(table, Map.of());
-        Map<String, List<Object>> after = now.getOrDefault(table, Map.of());
+    private static void upsert(Connection c, Diff d, boolean single, String table, String sql, int keyParts) throws SQLException {
+        Map<String, List<Object>> rows = d.upserts.get(table);
+        if (rows == null) {
+            return;
+        }
         try (Rows r = new Rows(c, table, sql, single)) {
-            for (Map.Entry<String, List<Object>> e : after.entrySet()) {
-                if (e.getValue().equals(before.get(e.getKey()))) {
-                    continue;
-                }
+            for (Map.Entry<String, List<Object>> e : rows.entrySet()) {
                 int i = 1;
                 for (String part : e.getKey().split("\\|", keyParts)) {
                     r.ps.setString(i++, part);
@@ -694,15 +1159,13 @@ final class PgStore implements Persistence {
         }
     }
 
-    private void delete(Connection c, Map<String, Map<String, List<Object>>> now, boolean single, String table, String sql,
-                        int keyParts) throws SQLException {
-        Map<String, List<Object>> before = written.getOrDefault(table, Map.of());
-        Map<String, List<Object>> after = now.getOrDefault(table, Map.of());
+    private static void delete(Connection c, Diff d, boolean single, String table, String sql, int keyParts) throws SQLException {
+        Set<String> keys = d.deletes.get(table);
+        if (keys == null) {
+            return;
+        }
         try (Rows r = new Rows(c, table, sql, single)) {
-            for (String key : before.keySet()) {
-                if (after.containsKey(key)) {
-                    continue;
-                }
+            for (String key : keys) {
                 int i = 1;
                 for (String part : key.split("\\|", keyParts)) {
                     r.ps.setString(i++, part);
@@ -729,80 +1192,108 @@ final class PgStore implements Persistence {
         }
     }
 
-    /** The state as rows: table -> key ("a|b" for composite keys) -> values in SQL order. */
-    static Map<String, Map<String, List<Object>>> snapshot(State s) {
-        Map<String, Map<String, List<Object>>> t = new HashMap<>();
-        Map<String, List<Object>> users = table(t, "users");
-        for (State.User u : s.users.values()) {
-            users.put(u.uuid, List.of(u.name, u.firstSeen, u.lastSeen));
+    // ---------------------------------------------------------------- the state as rows
+
+    /** The parts of an account, or a group. */
+    private static List<State.Key> keys(String id) {
+        if (id.length() != 32) { // group ids are shorter
+            return List.of(new State.Key(State.Part.GROUP, id));
         }
-        Map<String, List<Object>> friendships = table(t, "friendships");
-        s.friends.forEach((a, m) -> m.forEach((b, since) -> {
-            if (a.compareTo(b) < 0 && users.containsKey(a) && users.containsKey(b)) {
-                friendships.put(a + "|" + b, List.of(since));
+        List<State.Key> l = new ArrayList<>();
+        for (State.Part p : State.Part.values()) {
+            if (p != State.Part.GROUP) {
+                l.add(new State.Key(p, id));
             }
-        }));
-        pairRows(s.requests, table(t, "requests"), users);
-        pairRows(s.blocks, table(t, "blocks"), users);
-        Map<String, List<Object>> groups = table(t, "groups");
-        Map<String, List<Object>> roles = table(t, "roles");
-        Map<String, List<Object>> members = table(t, "members");
-        Map<String, List<Object>> convs = table(t, "convs");
-        for (State.GroupRec g : s.groups.values()) {
-            if (!users.containsKey(g.owner)) {
-                continue;
-            }
-            groups.put(g.id, List.of(g.name, g.description == null ? "" : g.description, g.icon, g.color, g.owner, g.created));
-            int pos = 0;
-            for (Role r : g.roles.values()) {
-                roles.put(g.id + "|" + r.id, List.of(r.name, r.icon, r.color, r.manage, pos++));
-            }
-            pos = 0;
-            for (Map.Entry<String, State.MemberRec> m : g.members.entrySet()) {
-                if (users.containsKey(m.getKey())) {
-                    members.put(g.id + "|" + m.getKey(), List.of(m.getValue().role, m.getValue().joined, pos));
+        }
+        return l;
+    }
+
+    /** The whole state, without parts that have no rows. */
+    static Map<State.Key, Map<Row, List<Object>>> snapshot(State s) {
+        Map<State.Key, Map<Row, List<Object>>> all = new LinkedHashMap<>();
+        Set<String> ids = new LinkedHashSet<>(s.users.keySet());
+        ids.addAll(s.groups.keySet());
+        for (String id : ids) {
+            for (State.Key k : keys(id)) {
+                Map<Row, List<Object>> rows = rows(s, k);
+                if (!rows.isEmpty()) {
+                    all.put(k, rows);
                 }
-                pos++;
             }
         }
-        for (String conv : s.messages.keySet()) {
-            convs.put(conv, List.of());
+        return all;
+    }
+
+    /** What the database holds for one part of the state; only what refers to known accounts. */
+    private static Map<Row, List<Object>> rows(State s, State.Key k) {
+        Map<Row, List<Object>> rows = new LinkedHashMap<>();
+        String id = k.id();
+        if (k.part() == State.Part.GROUP) {
+            groupRows(s, s.groups.get(id), rows);
+            return rows;
         }
-        Map<String, List<Object>> convMembers = table(t, "convMembers");
-        Map<String, long[]> readMute = new LinkedHashMap<>();
-        s.reads.forEach((uuid, m) -> m.forEach((conv, id) -> readMute.computeIfAbsent(conv + "|" + uuid, k -> new long[2])[0] = id));
-        s.muted.forEach((uuid, set) -> set.forEach(conv -> readMute.computeIfAbsent(conv + "|" + uuid, k -> new long[2])[1] = 1));
-        readMute.forEach((key, v) -> {
-            String conv = key.substring(0, key.lastIndexOf('|'));
-            String uuid = key.substring(key.lastIndexOf('|') + 1);
-            if (users.containsKey(uuid) && validConv(conv)) {
-                convs.put(conv, List.of());
-                convMembers.put(key, List.of(v[0], v[1] == 1));
+        State.User u = s.users.get(id);
+        if (u == null) {
+            return rows;
+        }
+        switch (k.part()) {
+            case USER -> rows.put(new Row("users", id), List.of(u.name, u.firstSeen, u.lastSeen));
+            case RELATIONS -> {
+                s.friends.getOrDefault(id, Map.of()).forEach((b, since) -> {
+                    if (id.compareTo(b) < 0 && s.users.containsKey(b)) { // stored once, with the smaller uuid
+                        rows.put(new Row("friendships", id + "|" + b), List.of(since));
+                    }
+                });
+                pairRows(s, id, s.requests, "requests", rows);
+                pairRows(s, id, s.blocks, "blocks", rows);
+            }
+            case READS -> {
+                Map<String, Long> reads = s.reads.getOrDefault(id, Map.of());
+                Set<String> muted = s.muted.getOrDefault(id, Set.of());
+                Set<String> convs = new LinkedHashSet<>(reads.keySet());
+                convs.addAll(muted);
+                for (String conv : convs) {
+                    long read = reads.getOrDefault(conv, 0L);
+                    if ((read > 0 || muted.contains(conv)) && (Conv.isDm(conv) || Conv.isGroup(conv))) {
+                        rows.put(new Row("convMembers", conv + "|" + id), List.of(read, muted.contains(conv)));
+                    }
+                }
+            }
+            case SETTINGS -> {
+                State.Settings x = s.settings.get(id);
+                if (x != null) {
+                    rows.put(new Row("settings", id), List.of(x.requestPolicy, x.presenceMode, x.updated, x.showBadge));
+                }
+            }
+            default -> throw new IllegalArgumentException(k.toString());
+        }
+        return rows;
+    }
+
+    private static void groupRows(State s, State.GroupRec g, Map<Row, List<Object>> rows) {
+        if (g == null || !s.users.containsKey(g.owner)) {
+            return;
+        }
+        rows.put(new Row("groups", g.id), List.of(g.name, g.description == null ? "" : g.description, g.icon, g.color, g.owner, g.created));
+        int pos = 0;
+        for (Role r : g.roles.values()) {
+            rows.put(new Row("roles", g.id + "|" + r.id), List.of(r.name, r.icon, r.color, r.manage, pos++));
+        }
+        pos = 0;
+        for (Map.Entry<String, State.MemberRec> m : g.members.entrySet()) {
+            if (s.users.containsKey(m.getKey())) {
+                rows.put(new Row("members", g.id + "|" + m.getKey()), List.of(m.getValue().role, m.getValue().joined, pos));
+            }
+            pos++;
+        }
+    }
+
+    private static void pairRows(State s, String a, Map<String, Map<String, Long>> src, String table, Map<Row, List<Object>> rows) {
+        src.getOrDefault(a, Map.of()).forEach((b, at) -> {
+            if (!a.equals(b) && s.users.containsKey(b)) {
+                rows.put(new Row(table, a + "|" + b), List.of(at));
             }
         });
-        Map<String, List<Object>> settings = table(t, "settings");
-        s.settings.forEach((uuid, x) -> {
-            if (users.containsKey(uuid)) {
-                settings.put(uuid, List.of(x.requestPolicy, x.presenceMode, x.updated, x.showBadge));
-            }
-        });
-        return t;
-    }
-
-    private static boolean validConv(String conv) {
-        return Conv.isDm(conv) || Conv.isGroup(conv);
-    }
-
-    private static void pairRows(Map<String, Map<String, Long>> src, Map<String, List<Object>> into, Map<String, List<Object>> users) {
-        src.forEach((a, m) -> m.forEach((b, at) -> {
-            if (!a.equals(b) && users.containsKey(a) && users.containsKey(b)) {
-                into.put(a + "|" + b, List.of(at));
-            }
-        }));
-    }
-
-    private static Map<String, List<Object>> table(Map<String, Map<String, List<Object>>> t, String name) {
-        return t.computeIfAbsent(name, k -> new LinkedHashMap<>());
     }
 
     /** Queued and written with the next {@link #prepare} (no database round trip inside the server lock). */
@@ -845,6 +1336,7 @@ final class PgStore implements Persistence {
 
     @Override
     public synchronized void close() {
+        closeGuard();
         if (db != null) {
             try {
                 db.close();

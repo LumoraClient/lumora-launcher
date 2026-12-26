@@ -93,6 +93,9 @@ public final class SocialClient implements AutoCloseable {
     /** After a page of history could not be loaded, the next try waits this long. */
     private static final long HISTORY_RETRY_MS = 10_000;
 
+    /** What this client understands beyond the first version of the protocol ({@code hello.caps}). */
+    private static final List<String> CAPS = List.of("account");
+
     private final URI uri;
     private final Identity identity;
     private final String clientKind;
@@ -122,6 +125,9 @@ public final class SocialClient implements AutoCloseable {
     /** The Lumora ranks of those players, only the ones that are shown. */
     private final Map<String, dev.lumora.social.model.Rank> lumoraRanks = new HashMap<>();
     private List<Profile> blocked = List.of();
+    private Limits limits = Limits.STANDARD;
+    private long mutedUntil;
+    private long deletionDue;
     private final Map<String, Group> groups = new LinkedHashMap<>();
     private final Map<String, ConversationInfo> convs = new HashMap<>();
     private final Map<String, List<ChatMessage>> messages = new HashMap<>();
@@ -244,7 +250,7 @@ public final class SocialClient implements AutoCloseable {
                 }
                 lastSeen = System.currentTimeMillis();
                 sendRaw(Js.op("hello").put("v", Rules.PROTOCOL).put("profile", identity.profile().json())
-                        .put("client", clientKind).put("version", clientVersion).toString());
+                        .put("client", clientKind).put("version", clientVersion).put("caps", Js.array(CAPS, Js::prim)).toString());
                 reason = null;
                 while (reason == null && !closed) {
                     try {
@@ -439,6 +445,14 @@ public final class SocialClient implements AutoCloseable {
                     fire(SocialEvent.of(SocialEvent.Kind.SETTINGS));
                 }
             }
+            case "account" -> {
+                JsonObject deletion = Js.obj(o, "deletion");
+                synchronized (this) {
+                    mutedUntil = Js.num(o, "mutedUntil", 0);
+                    deletionDue = Js.num(deletion, "due", 0);
+                }
+                fire(SocialEvent.of(SocialEvent.Kind.SETTINGS));
+            }
             case "friends" -> {
                 List<Friend> list = Js.list(o, "friends", Friend::read);
                 synchronized (this) {
@@ -629,6 +643,10 @@ public final class SocialClient implements AutoCloseable {
             party = pa;
             partyInvites = List.copyOf(pi);
             applySettings(settingsJson, bl);
+            limits = Limits.read(Js.obj(o, "limits"));
+            // told right after this; an older server knows neither
+            mutedUntil = 0;
+            deletionDue = 0;
             groups.clear();
             for (Group g : gl) {
                 groups.put(g.id, g);
@@ -1477,6 +1495,21 @@ public final class SocialClient implements AutoCloseable {
         return blocked.stream().anyMatch(p -> p.uuid.equals(uuid));
     }
 
+    /** What the server allows; those of {@link Rules} until it says something else. */
+    public synchronized Limits limits() {
+        return limits;
+    }
+
+    /** Until when this account may not write (epoch milliseconds): 0 if it may, -1 for good. */
+    public synchronized long mutedUntil() {
+        return mutedUntil;
+    }
+
+    /** When this account will be deleted because its owner asked for it (epoch milliseconds), 0 if not. */
+    public synchronized long deletionDue() {
+        return deletionDue;
+    }
+
     /** Presence of a friend, or OFFLINE for anyone else (presence is only shared between friends). */
     public synchronized Presence presenceOf(String uuid) {
         Profile me = self();
@@ -1485,6 +1518,24 @@ public final class SocialClient implements AutoCloseable {
         }
         Friend f = friends.get(uuid);
         return f == null ? Presence.OFFLINE : f.presence;
+    }
+
+    /** The limits of the server the player meets while typing or in a list. */
+    public record Limits(int message, int groupName, int groupDescription, int groups, int groupMembers, int friends) {
+        static final Limits STANDARD = new Limits(Rules.MESSAGE_MAX, Rules.GROUP_NAME_MAX, Rules.GROUP_DESCRIPTION_MAX,
+                Rules.GROUPS_PER_USER_MAX, Rules.GROUP_MEMBERS_MAX, Rules.FRIENDS_MAX);
+
+        /** What is missing or makes no sense is the standard. */
+        static Limits read(JsonObject o) {
+            return new Limits(number(o, "message", STANDARD.message), number(o, "groupName", STANDARD.groupName),
+                    number(o, "groupDescription", STANDARD.groupDescription), number(o, "groups", STANDARD.groups),
+                    number(o, "groupMembers", STANDARD.groupMembers), number(o, "friends", STANDARD.friends));
+        }
+
+        private static int number(JsonObject o, String key, int standard) {
+            long v = Js.num(o, key, standard);
+            return v < 0 || v > 1_000_000 ? standard : (int) v;
+        }
     }
 
     /** Failure reported to the UI, which shows {@link #text}; the message is only the plain text of the server. */

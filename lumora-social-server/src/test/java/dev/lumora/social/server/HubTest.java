@@ -170,6 +170,49 @@ class HubTest {
         }
     }
 
+    /** Its id could be given to another message after a crash. */
+    @Test
+    void nobodySeesAMessageBeforeItIsStored() throws Exception {
+        friends(MAX, TOBY);
+        start((name, id) -> name.equals(MAX.name) ? MAX : TOBY);
+        String conv = Conv.dm(MAX.uuid, TOBY.uuid);
+        try (RawClient max = RawClient.login(server.port(), MAX); RawClient toby = RawClient.login(server.port(), TOBY)) {
+            store.broken = true;
+            max.send("{\"op\":\"msg.send\",\"conv\":\"" + conv + "\",\"text\":\"Geheim\",\"nonce\":\"n1\"}");
+            for (RawClient c : List.of(max, toby)) {
+                c.ok("{\"op\":\"msg.history\",\"conv\":\"" + conv + "\"}");
+                c.ok("{\"op\":\"msg.search\",\"q\":\"geheim\"}");
+                c.send("{\"op\":\"msg.read\",\"conv\":\"" + conv + "\",\"id\":99}");
+            }
+            try (RawClient again = RawClient.login(server.port(), MAX)) {
+                for (RawClient c : List.of(max, toby, again)) {
+                    assertFalse(c.received.stream().anyMatch(m -> m.contains("Geheim")), "seen before it was stored");
+                }
+            }
+            store.broken = false;
+            toby.await("msg");
+            toby.ok("{\"op\":\"msg.search\",\"q\":\"geheim\"}");
+        }
+    }
+
+    @Test
+    void theSameNonceInAnotherConversationIsAnotherMessage() throws Exception {
+        Profile sarah = SocialServerTest.SARAH;
+        friends(MAX, TOBY);
+        friends(MAX, sarah);
+        start((name, id) -> name.equals(MAX.name) ? MAX : name.equals(TOBY.name) ? TOBY : sarah);
+        try (RawClient max = RawClient.login(server.port(), MAX); RawClient toby = RawClient.login(server.port(), TOBY);
+             RawClient other = RawClient.login(server.port(), sarah)) {
+            String send = "{\"op\":\"msg.send\",\"conv\":\"%s\",\"text\":\"%s\",\"nonce\":\"n1\"}";
+            max.ok(send.formatted(Conv.dm(MAX.uuid, TOBY.uuid), "eins"));
+            max.ok(send.formatted(Conv.dm(MAX.uuid, TOBY.uuid), "eins"));
+            max.ok(send.formatted(Conv.dm(MAX.uuid, sarah.uuid), "zwei"));
+            toby.await("msg");
+            other.await("msg");
+            assertEquals(List.of("eins", "zwei"), store.stored.stream().map(m -> m.text).toList());
+        }
+    }
+
     @Test
     void acceptingRespectsTheFriendLimitOfBoth() throws Exception {
         user(MAX);
@@ -201,15 +244,20 @@ class HubTest {
     /** Every code in the sources has its text, and there is no text without a use. */
     @Test
     void everyCodeHasAText() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/dev/lumora/social/server/Hub.java"));
+        StringBuilder all = new StringBuilder();
+        try (Stream<Path> files = Files.list(Path.of("src/main/java/dev/lumora/social/server"))) {
+            for (Path p : files.filter(p -> p.toString().endsWith(".java")).sorted().toList()) {
+                all.append(Files.readString(p));
+            }
+        }
+        // operations of the protocol and the keys of the limits are no texts
+        String source = all.toString().replaceAll("SILENT = Set\\.of\\([^)]*\\)", "")
+                .replaceAll("(?:\\.on\\w*|\\bop|\\b[A-Z_]+)\\(\"[a-z_.]+\"", "(");
         Set<String> used = new java.util.TreeSet<>();
-        Matcher m = Pattern.compile("\"((?:account|block|conv|emote|friend|group|login|msg|party|player|rate|request|server|settings|status)"
-                + "\\.[a-z_.]+)\"(?! ->|, \")").matcher(source);
+        Matcher m = Pattern.compile("\"((?:account|block|conv|emote|friend|group|limits|login|msg|party|player|rate|request|sanction|server"
+                + "|settings|status)\\.[a-z_.]+)\"").matcher(source);
         while (m.find()) {
             used.add(m.group(1));
-        }
-        for (String code : List.of("emote.stop", "msg.update", "party.invites", "group.removed")) {
-            used.remove(code); // operations of the protocol, not texts
         }
         assertEquals(List.of(), used.stream().filter(c -> !Texts.has(c)).toList());
         assertTrue(used.size() > 60, "found only " + used.size());

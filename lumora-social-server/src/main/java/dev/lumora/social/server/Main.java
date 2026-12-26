@@ -50,6 +50,11 @@ public final class Main {
             return hub.onlineUsers();
         }
 
+        /** For the REST service. */
+        SocialApi hub() {
+            return hub.admin;
+        }
+
         @Override
         public void close() {
             ws.close();
@@ -157,13 +162,14 @@ public final class Main {
         Log.info("Lumora Social server listening on " + bind + ":" + r.port() + (tls != null ? " (TLS)" : " (no TLS)")
                 + ", data: " + where);
         ReleaseService releases = releasesPort == 0 ? null : releases(releasesPort, data, dev);
+        // releases.social(r.hub()); // REST agent
         CountDownLatch stop = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             Log.info("Stopping");
-            r.close();
             if (releases != null) {
-                releases.close();
+                releases.close(); // first: its requests need the hub
             }
+            r.close();
             stop.countDown();
         }));
         stop.await();
@@ -235,6 +241,7 @@ public final class Main {
 
     /** Copies a file data directory (state.json, messages/) into an empty database; refuses a database with data. */
     static void importInto(PgStore pg, Path dir) throws IOException {
+        pg.claim();
         if (!pg.empty()) {
             Log.info("Import skipped: the database already holds players");
             return;

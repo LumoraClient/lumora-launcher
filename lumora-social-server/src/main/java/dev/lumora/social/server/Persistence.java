@@ -4,12 +4,13 @@ import dev.lumora.social.model.ChatMessage;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * Where the server keeps its data. {@link Hub} works on the in-memory {@link State} and hands it over once a second when
- * something changed; new and changed messages are passed on as they happen. Implementations: {@link PgStore}
+ * Where the server keeps its data. {@link Hub} works on the in-memory {@link State} and hands over what changed, at the
+ * latest after a second; new and changed messages are passed on as they happen. Implementations: {@link PgStore}
  * (PostgreSQL, production) and {@link FileStore} (files, for development, tests and importing old data).
  *
  * <p>Saving has two steps, so that a slow disk or database never holds up the server: {@link #prepare} takes what has to
@@ -25,16 +26,29 @@ interface Persistence extends AutoCloseable {
     }
 
     /**
-     * The changes of the state (players, friends, requests, blocks, groups, read positions, settings) and the messages
-     * queued so far.
+     * The changes the state noted ({@link State#takeChanged}: players, friends, requests, blocks, groups, read positions,
+     * settings) and the messages queued so far.
      */
     Write prepare(State s);
+
+    /** The same after comparing the whole state with what was written, whether a change was noted or not. */
+    default Write prepareAll(State s) {
+        return prepare(s);
+    }
+
+    /**
+     * Compares the next part of the state with the next {@link #prepare}, so that a change nobody noted is found in time.
+     * Called regularly under the hub's lock; false if there is nothing to compare.
+     */
+    default boolean checkNext(State s) {
+        return false;
+    }
 
     /** Only the queued messages, for confirming them quickly. {@code nextMessageId} is stored with them. */
     Write prepareMessages(long nextMessageId);
 
     default void save(State s) throws IOException {
-        prepare(s).run();
+        prepareAll(s).run();
     }
 
     /** A new message, written with the next {@link Write}; {@code nonce} is the sender's own id for it (may be null). */
@@ -48,21 +62,105 @@ interface Persistence extends AutoCloseable {
 
     void deleteConversation(String conv) throws IOException;
 
+    // ------------------------------------------------------------------ administration
+
     /**
-     * What the administrator sets for accounts.
+     * A warning, mute or ban.
      *
-     * @param ranks  uuid to role of all accounts that are more than a normal user
-     * @param banned accounts that may not use Lumora Social
+     * @param by      the moderator; null if that account is gone
+     * @param expires end in epoch milliseconds, 0 for good
+     * @param lifted  when it was ended early, 0 if it was not
      */
-    record Accounts(Map<String, String> ranks, Set<String> banned) {
+    record Sanction(long id, String uuid, String kind, String reason, String by, long issued, long expires, long lifted,
+                    String liftedBy) {
+        boolean inForce(long now) {
+            return lifted == 0 && (expires == 0 || expires > now);
+        }
+    }
+
+    /** A deletion somebody asked for: when, and when it is due. */
+    record Deletion(long requested, long due) {
+    }
+
+    /**
+     * What is kept about accounts besides the state.
+     *
+     * @param ranks     uuid to role of all accounts that are more than a normal user
+     * @param banned    accounts the administrator locked out
+     * @param sanctions those in force
+     * @param deletions uuid to the deletion the account asked for
+     * @param settings  limits that differ from the standard, unchecked
+     */
+    record Accounts(Map<String, String> ranks, Set<String> banned, List<Sanction> sanctions, Map<String, Deletion> deletions,
+                    Map<String, Long> settings) {
     }
 
     /**
      * The administrator changes ranks and bans in the store while the server runs ({@code --set-role}, {@code --ban}), so
-     * {@link Hub} reads them again and again and never writes them. Called off the hub's lock.
+     * {@link AccountService} reads them again and again and never writes them. Called off the hub's lock, as everything
+     * below that writes at once: it is stored when the method returns.
      */
     default Accounts accounts() throws IOException {
-        return new Accounts(Map.of(), Set.of());
+        return new Accounts(Map.of(), Set.of(), List.of(), Map.of(), Map.of());
+    }
+
+    /** @param value null for the standard */
+    default void saveSetting(String key, Long value, String by) throws IOException {
+        throw new UnsupportedOperationException();
+    }
+
+    /** Stores a new one; gives it back with its id. */
+    default Sanction addSanction(Sanction s) throws IOException {
+        throw new UnsupportedOperationException();
+    }
+
+    /** Ends one early; false if there is none in force with this id. */
+    default boolean liftSanction(long id, String by, long at) throws IOException {
+        throw new UnsupportedOperationException();
+    }
+
+    /** All of an account, newest first, also those that are over. */
+    default List<Sanction> sanctions(String uuid) throws IOException {
+        throw new UnsupportedOperationException();
+    }
+
+    default void addDeletion(String uuid, Deletion d) throws IOException {
+        throw new UnsupportedOperationException();
+    }
+
+    default void removeDeletion(String uuid) throws IOException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Deletes everything about an account and its deletion job with the next {@link #prepare}, after the changes of the
+     * state: all of it or nothing. Punishments in force stay, entries of the protocol lose the account. Called under the
+     * hub's lock, after the account is gone from the state.
+     */
+    default void deleteAccount(String uuid) {
+        throw new UnsupportedOperationException();
+    }
+
+    /** Removes punishments that are over and belong to accounts that do not exist any more. */
+    default void forgetSanctions() throws IOException {
+    }
+
+    /** An entry of the protocol; the actor is the account asked for. */
+    record Audit(long at, String action, String target, String detail) {
+    }
+
+    /**
+     * What the store alone knows about an account.
+     *
+     * @param names    every name it was seen with, and since when
+     * @param messages all of its own ones, also those the state does not keep
+     */
+    record Stored(Map<String, Long> names, List<ChatMessage> messages, List<Audit> audits) {
+    }
+
+    /** Called off the hub's lock; may take a while but never holds up saving. */
+    default Stored stored(String uuid) throws IOException {
+        throw new UnsupportedOperationException();
     }
 
     /** Records a security-relevant action (login, block, ban, settings). Never throws. */

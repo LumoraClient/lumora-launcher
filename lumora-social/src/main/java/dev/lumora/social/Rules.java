@@ -67,6 +67,10 @@ public final class Rules {
     public static final List<Integer> COLORS = List.of(0x18B4CC, 0x4F7CFF, 0x8B5CF6, 0xEC4899, 0xF2555A, 0xF5B342,
             0x3DD68C, 0x22C3A6, 0x98A1AD, 0xE8EAED);
 
+    /** Entries of a list of capabilities that count. */
+    private static final int CAPS_MAX = 32;
+    private static final Pattern CAP = Pattern.compile("[a-z0-9.]{1,32}");
+
     private static final Pattern NAME = Pattern.compile("[A-Za-z0-9_]{1,16}");
     private static final Pattern UUID = Pattern.compile("[0-9a-f]{32}");
 
@@ -142,6 +146,22 @@ public final class Rules {
         }
         String u = s.replace("-", "").toLowerCase(Locale.ROOT);
         return UUID.matcher(u).matches() ? u : null;
+    }
+
+    /** What the other side offers or understands ({@code hello.caps}, {@code welcome.caps}); what is no valid id is skipped. */
+    public static java.util.Set<String> caps(com.google.gson.JsonElement in) {
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        if (in != null && in.isJsonArray()) {
+            for (com.google.gson.JsonElement e : in.getAsJsonArray()) {
+                if (out.size() >= CAPS_MAX) {
+                    break;
+                }
+                if (e.isJsonPrimitive() && e.getAsJsonPrimitive().isString() && CAP.matcher(e.getAsString()).matches()) {
+                    out.add(e.getAsString());
+                }
+            }
+        }
+        return out;
     }
 
     /** The key of a shared status (an addon id), or null if it is not one. */

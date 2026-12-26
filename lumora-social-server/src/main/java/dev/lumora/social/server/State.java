@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -70,6 +71,37 @@ final class State {
         }
     }
 
+    /** What is written together: the parts of an account, a group with its roles and members. */
+    enum Part { USER, RELATIONS, READS, SETTINGS, GROUP }
+
+    /** @param id uuid of the account or id of the group */
+    record Key(Part part, String id) {
+    }
+
+    /**
+     * What changed since the store took it last. Everything here that changes an entry notes it; whoever changes a
+     * {@link User} or {@link GroupRec} directly calls {@link #touch}.
+     */
+    private Set<Key> changed = new HashSet<>();
+    /** Counts the changes: tells whether a request made one and whether there is something to write. */
+    long changes;
+
+    void touch(Part part, String id) {
+        changed.add(new Key(part, id));
+        changes++;
+    }
+
+    void touch(GroupRec g) {
+        touch(Part.GROUP, g.id);
+    }
+
+    /** The changes noted so far, which are the caller's to write now. */
+    Set<Key> takeChanged() {
+        Set<Key> c = changed;
+        changed = new HashSet<>();
+        return c;
+    }
+
     final Map<String, User> users = new HashMap<>();
     /** uuid -> (friend uuid -> since); always stored in both directions */
     final Map<String, Map<String, Long>> friends = new HashMap<>();
@@ -85,20 +117,37 @@ final class State {
     /** uuid -> privacy and status settings (absent = defaults) */
     final Map<String, Settings> settings = new HashMap<>();
     long nextMessageId = 1;
-    /** uuid -> nonces of the messages sent last -> message id: a message sent again is recognised. */
+    /**
+     * uuid -> conversation and nonce of the messages sent last -> message id: a message sent again is recognised. The same
+     * nonce in another conversation is another message.
+     */
     final Map<String, LinkedHashMap<String, Long>> nonces = new HashMap<>();
 
+    /** The message the player sent to this conversation with this nonce, or null. */
+    Long byNonce(String uuid, String conv, String nonce) {
+        LinkedHashMap<String, Long> m = nonces.get(uuid);
+        return m == null ? null : m.get(conv + " " + nonce);
+    }
+
+    void forgetNonce(String uuid, String conv, String nonce) {
+        LinkedHashMap<String, Long> m = nonces.get(uuid);
+        if (m != null) {
+            m.remove(conv + " " + nonce);
+        }
+    }
+
     /** Remembers the newest nonces of a player. */
-    void nonce(String uuid, String nonce, long id) {
+    void nonce(String uuid, String conv, String nonce, long id) {
         LinkedHashMap<String, Long> m = nonces.computeIfAbsent(uuid, k -> new LinkedHashMap<>());
-        m.put(nonce, id);
+        m.put(conv + " " + nonce, id);
         if (m.size() > 200) {
             Iterator<String> it = m.keySet().iterator();
             it.next();
             it.remove();
         }
     }
-    /** conv -> newest messages (loaded from the message files, at most Rules.HISTORY_KEPT) */
+
+    /** conv -> newest messages, at most Rules.HISTORY_KEPT; only stored ones, see {@link ConversationService} */
     final Map<String, ArrayDeque<dev.lumora.social.model.ChatMessage>> messages = new HashMap<>();
 
     JsonObject json() {
@@ -147,13 +196,114 @@ final class State {
         return o;
     }
 
-    /** The settings of a player, created with defaults on first change. */
+    // ------------------------------------------------------------------ changes
+
+    void befriend(String a, String b, long at) {
+        friends.computeIfAbsent(a, k -> new HashMap<>()).put(b, at);
+        friends.computeIfAbsent(b, k -> new HashMap<>()).put(a, at);
+        touch(Part.RELATIONS, a);
+        touch(Part.RELATIONS, b);
+    }
+
+    /** False if they were no friends. */
+    boolean unfriend(String a, String b) {
+        boolean were = remove(friends, a, b);
+        were |= remove(friends, b, a);
+        if (were) {
+            touch(Part.RELATIONS, a);
+            touch(Part.RELATIONS, b);
+        }
+        return were;
+    }
+
+    void request(String from, String to, long at) {
+        requests.computeIfAbsent(from, k -> new HashMap<>()).put(to, at);
+        touch(Part.RELATIONS, from);
+    }
+
+    boolean dropRequest(String from, String to) {
+        boolean was = remove(requests, from, to);
+        if (was) {
+            touch(Part.RELATIONS, from);
+        }
+        return was;
+    }
+
+    void block(String blocker, String blocked, long at) {
+        blocks.computeIfAbsent(blocker, k -> new HashMap<>()).putIfAbsent(blocked, at);
+        touch(Part.RELATIONS, blocker);
+    }
+
+    boolean unblock(String blocker, String blocked) {
+        boolean was = remove(blocks, blocker, blocked);
+        if (was) {
+            touch(Part.RELATIONS, blocker);
+        }
+        return was;
+    }
+
+    private static boolean remove(Map<String, Map<String, Long>> m, String a, String b) {
+        Map<String, Long> inner = m.get(a);
+        return inner != null && inner.remove(b) != null;
+    }
+
+    void read(String uuid, String conv, long id) {
+        reads.computeIfAbsent(uuid, k -> new HashMap<>()).put(conv, id);
+        touch(Part.READS, uuid);
+    }
+
+    void mute(String uuid, String conv, boolean on) {
+        Set<String> set = muted.computeIfAbsent(uuid, k -> new HashSet<>());
+        if (on) {
+            set.add(conv);
+        } else {
+            set.remove(conv);
+        }
+        touch(Part.READS, uuid);
+    }
+
+    /** Read position and mute of somebody who is not in the conversation any more. */
+    void leave(String uuid, String conv) {
+        boolean was = remove(reads, uuid, conv);
+        Set<String> m = muted.get(uuid);
+        was |= m != null && m.remove(conv);
+        if (was) {
+            touch(Part.READS, uuid);
+        }
+    }
+
+    /** A conversation is gone with everything kept about it. */
+    void forget(String conv) {
+        messages.remove(conv);
+        Set<String> with = new HashSet<>(reads.keySet());
+        with.addAll(muted.keySet());
+        for (String uuid : with) {
+            leave(uuid, conv);
+        }
+    }
+
+    /** An account is gone; nothing refers to it any more ({@link DeletionService}). */
+    void remove(String uuid) {
+        for (Map<String, ?> m : List.of(users, friends, requests, blocks, settings, reads, muted, nonces)) {
+            m.remove(uuid);
+        }
+        for (Part p : Part.values()) {
+            if (p != Part.GROUP) {
+                touch(p, uuid);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ settings
+
     Settings settingsOf(String uuid) {
         Settings s = settings.get(uuid);
         return s != null ? s : DEFAULT_SETTINGS;
     }
 
+    /** The settings of a player to change, created with defaults the first time. */
     Settings editSettings(String uuid) {
+        touch(Part.SETTINGS, uuid);
         return settings.computeIfAbsent(uuid, k -> new Settings());
     }
 

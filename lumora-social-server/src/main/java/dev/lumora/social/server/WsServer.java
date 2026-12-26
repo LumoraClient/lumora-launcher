@@ -241,7 +241,7 @@ final class WsServer implements Closeable {
                     len = (len << 8) | readByte(in);
                 }
             }
-            if (len > MAX_FRAME) {
+            if (len < 0 || len > MAX_FRAME) { // 64 bits with the highest one set are negative here
                 conn.close(1009, "frame too large");
                 return;
             }

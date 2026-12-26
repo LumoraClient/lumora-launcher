@@ -30,7 +30,7 @@ interface SocialApi {
     JsonObject sanctions(String uuid) throws IOException;
 
     /**
-     * A warning, mute or ban, effective at once and on all connections.
+     * A warning, mute or ban, effective at once and on all connections. Stored when this returns.
      *
      * @param by      the moderator; never the account itself, nor somebody of the same or a higher rank
      * @param expires end in epoch milliseconds, 0 for good
@@ -38,7 +38,10 @@ interface SocialApi {
      */
     JsonObject sanction(String by, String uuid, String kind, String reason, long expires) throws IOException;
 
-    /** Ends a sanction early; false if there is none with this id in force. */
+    /**
+     * Ends a sanction early; false if there is none with this id in force. The caller knows only the id, so this checks the
+     * same as {@link #sanction}: refused for the own account and for one of the same or a higher rank.
+     */
     boolean lift(String by, long id) throws IOException;
 
     /** {@code {settings: [{key, value, default, min, max}]}}, sorted by key. */

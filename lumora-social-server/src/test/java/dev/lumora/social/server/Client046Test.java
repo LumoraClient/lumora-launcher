@@ -200,7 +200,8 @@ class Client046Test {
             save(then, found[0]);
         }
         assertEquals(List.of(), List.copyOf(problems), what);
-        peers.forEach((name, p) -> assertFalse(p.wire.isClosed(), () -> name + " lost the connection at " + what + ": " + p.wire.awaitClosed()));
+        peers.forEach((name, p) -> assertFalse(p.wire.isClosed(),
+                () -> name + " lost the connection at " + what + ": " + p.wire.awaitClosed()));
     }
 
     private JsonObject login(String peer, String kind, Profile p) throws IOException {
@@ -251,7 +252,8 @@ class Client046Test {
     private static JsonElement fill(JsonElement e, Map<String, JsonElement> values) {
         if (e.isJsonObject()) {
             JsonObject o = new JsonObject();
-            e.getAsJsonObject().entrySet().forEach(x -> o.add(fill(new JsonPrimitive(x.getKey()), values).getAsString(), fill(x.getValue(), values)));
+            e.getAsJsonObject().entrySet()
+                    .forEach(x -> o.add(fill(new JsonPrimitive(x.getKey()), values).getAsString(), fill(x.getValue(), values)));
             return o;
         }
         if (e.isJsonArray()) {

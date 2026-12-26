@@ -128,7 +128,8 @@ class LoadTest {
         }
 
         private Js.Obj message(int k) {
-            return Js.op("msg.send").put("conv", Conv.dm(self.uuid, other(1).self.uuid)).put("text", text(k)).put("nonce", "n" + n + "-" + k);
+            return Js.op("msg.send").put("conv", Conv.dm(self.uuid, other(1).self.uuid)).put("text", text(k))
+                    .put("nonce", "n" + n + "-" + k);
         }
 
         String text(int k) {
@@ -158,8 +159,8 @@ class LoadTest {
                     ask("lumora.who", Js.op("lumora.who").put("uuids", near));
                 }
                 if (t % 4 == 1) {
-                    wire.send(Js.op("presence").put("presence", Js.obj().put("state", "MULTIPLAYER").put("detail", "mc" + t + ".example.net")
-                            .put("version", "1.8.9").json()).toString());
+                    wire.send(Js.op("presence").put("presence", Js.obj().put("state", "MULTIPLAYER")
+                            .put("detail", "mc" + t + ".example.net").put("version", "1.8.9").json()).toString());
                 }
                 if (t % 4 == 3) {
                     ask("cosmetics.watch", Js.op("cosmetics.watch").put("uuids", near));
@@ -296,8 +297,8 @@ class LoadTest {
             report(report, "all requests", all);
             report.append(String.format(Locale.ROOT, "  all back at once %.0f/s, %d tries again%n", again, retries.get()));
             times.forEach((k, v) -> report(report, k, percentiles(List.of(v))));
-            report.append(String.format(Locale.ROOT, "  server heap      %.1f MB, %.1f KB for each player (%.1f MB empty)%n", used / 1048576.0,
-                    (used - empty) / 1024.0 / CLIENTS, empty / 1048576.0));
+            report.append(String.format(Locale.ROOT, "  server heap      %.1f MB, %.1f KB for each player (%.1f MB empty)%n",
+                    used / 1048576.0, (used - empty) / 1024.0 / CLIENTS, empty / 1048576.0));
             report.append("  messages         ").append(sent).append(" delivered live, ").append(lost).append(" lost");
             System.out.println(report);
 

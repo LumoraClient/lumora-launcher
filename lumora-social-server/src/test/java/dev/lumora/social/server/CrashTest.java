@@ -32,6 +32,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -231,7 +232,7 @@ class CrashTest {
         }
 
         /** Counts a confirmation at once, on the reading thread; a refusal is a mistake, the end of the server is not. */
-        private CompletableFuture<Void> confirm(CompletableFuture<JsonObject> f, String what, java.util.function.Consumer<JsonObject> then) {
+        private CompletableFuture<Void> confirm(CompletableFuture<JsonObject> f, String what, Consumer<JsonObject> then) {
             return f.thenAccept(r -> {
                 if (Js.str(r, "op", "").equals("ok")) {
                     then.accept(r);
@@ -259,7 +260,8 @@ class CrashTest {
         }
 
         private CompletableFuture<Void> send(Message m) {
-            return confirm(wire.request(Js.op("msg.send").put("conv", conv()).put("text", m.text).put("nonce", m.nonce).json()), "message", r -> {
+            Js.Obj send = Js.op("msg.send").put("conv", conv()).put("text", m.text).put("nonce", m.nonce);
+            return confirm(wire.request(send.json()), "message", r -> {
                 if (!idOfText.containsKey(m.text)) {
                     problems.add("confirmed without the message: " + m);
                 }

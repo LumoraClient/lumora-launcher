@@ -67,6 +67,8 @@ final class PgStore implements Persistence {
     private static final long SERVER_LOCK = 0x6c756d6f7261L;
     /** How long a new server waits for the old one to save and end (shortened by tests). */
     static long lockWaitMs = 30_000;
+    /** How often a write checks that the lock is still held (shortened by tests). */
+    static long lockCheckMs = 5_000;
 
     private final String url;
     private final Properties props;
@@ -309,7 +311,7 @@ final class PgStore implements Persistence {
         if (start == 0) {
             return; // a command or an import
         }
-        if (System.currentTimeMillis() - guardChecked > 5_000) {
+        if (System.currentTimeMillis() - guardChecked >= lockCheckMs) {
             if (guard == null || !guard.isValid(3)) {
                 closeGuard();
                 if (!lock()) {
@@ -1251,8 +1253,9 @@ final class PgStore implements Persistence {
                 Set<String> convs = new LinkedHashSet<>(reads.keySet());
                 convs.addAll(muted);
                 for (String conv : convs) {
-                    if (Conv.isDm(conv) || Conv.isGroup(conv)) {
-                        rows.put(new Row("convMembers", conv + "|" + id), List.of(reads.getOrDefault(conv, 0L), muted.contains(conv)));
+                    long read = reads.getOrDefault(conv, 0L);
+                    if ((read > 0 || muted.contains(conv)) && (Conv.isDm(conv) || Conv.isGroup(conv))) {
+                        rows.put(new Row("convMembers", conv + "|" + id), List.of(read, muted.contains(conv)));
                     }
                 }
             }

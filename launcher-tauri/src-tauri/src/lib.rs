@@ -773,6 +773,10 @@ pub fn run() {
             social::social_retry,
             social::social_reconnect,
             social::social_action,
+            social::account::social_account,
+            social::account::social_account_export,
+            social::account::social_account_delete,
+            social::account::social_account_keep,
             app_quit
         ])
         .build(tauri::generate_context!())

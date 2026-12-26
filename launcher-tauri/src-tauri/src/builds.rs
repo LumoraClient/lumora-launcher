@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use lumora_builds::manager::Sources;
-use lumora_builds::{player_data, BuildInfo, BuildManager, Channel, Downgrade, Error, Keys, Layout, Mode, Progress, ReleaseApi, Selection, Status};
+use lumora_builds::{player_data, BuildInfo, BuildManager, Channel, Downgrade, Error, Keys, Layout, Mode, Own, Progress, ReleaseApi, Selection, Status};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio_util::sync::CancellationToken;
@@ -68,6 +68,8 @@ pub struct Builds {
     api: ReleaseApi,
     root: PathBuf,
     shipped: PathBuf,
+    /// One sign-in at a time: a second join at Mojang would replace the first one.
+    signing_in: tokio::sync::Mutex<()>,
     /// What the server allowed the signed-in account in this session.
     access: Mutex<Option<Access>>,
     /// The server's last answer per channel.
@@ -92,7 +94,7 @@ fn server() -> (String, reqwest::Client, Keys) {
         }
     }
     let snapshot: Vec<&str> = SNAPSHOT_KEYS.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
-    (API.into(), crate::net::download_client(), Keys::new(&[PRODUCTION_KEY], &snapshot).expect("release keys of the launcher"))
+    (API.into(), crate::net::release_client(), Keys::new(&[PRODUCTION_KEY], &snapshot).expect("release keys of the launcher"))
 }
 
 fn shipped_schema() -> u32 {
@@ -107,8 +109,8 @@ fn channel_of(id: &str) -> GResult<Channel> {
 fn explain(e: Error) -> GameError {
     log::warn!("Lumora builds: {e}");
     match e {
-        Error::Network(_) | Error::Http(_) => GameError::new("builds.error.offline", &[]),
-        Error::NotAllowed => GameError::new("builds.error.not_allowed", &[]),
+        Error::Network(_) | Error::Http(_) | Error::Refused { .. } => GameError::new("builds.error.offline", &[]),
+        Error::NotAllowed | Error::NotSignedIn => GameError::new("builds.error.not_allowed", &[]),
         Error::NotFound => GameError::new("builds.error.not_found", &[]),
         Error::Signature | Error::Manifest(_) | Error::Changed(_) => GameError::new("builds.error.untrusted", &[]),
         Error::LauncherTooOld(v) => GameError::new("builds.error.launcher_old", &[&v]),
@@ -138,6 +140,7 @@ impl Builds {
             api: ReleaseApi::new(http, &addr).expect("address of the release server"),
             root: root.to_path_buf(),
             shipped: shipped.to_path_buf(),
+            signing_in: tokio::sync::Mutex::default(),
             access: Mutex::default(),
             known: Mutex::default(),
             loading: Mutex::default(),
@@ -381,24 +384,42 @@ fn view(state: &AppState) -> BuildsView {
     BuildsView { channel: selected.id(), shipped: crate::VERSION, channels, loading }
 }
 
-/// Signs the active account in at the release server, once per session and account. Without an account, or when that
-/// fails, everything that needs no permission keeps working.
-async fn sign_in(app: &AppHandle) {
+/// Signs the active account in at the release server, once per session and account (`again`: in any case). Without an
+/// account, or when that fails, everything that needs no permission keeps working.
+async fn sign_in(app: &AppHandle, again: bool) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let b = state.game.builds();
+    let _one = b.signing_in.lock().await;
     let list = state.accounts.list();
     let account = list.accounts.into_iter().find(|a| Some(&a.uuid) == list.active.as_ref());
     let Some(account) = account else {
         *lock(&b.access) = None;
         b.api.set_token(None);
-        return;
+        return Err(UiError { key: "social.no_session".into(), args: Vec::new() });
     };
     if lock(&b.access).as_ref().is_some_and(|a| a.uuid == account.uuid) {
-        return;
+        if !again {
+            return Ok(());
+        }
+    } else {
+        *lock(&b.access) = None;
+        b.api.set_token(None);
     }
-    *lock(&b.access) = None;
-    b.api.set_token(None);
-    log_in(app, account).await;
+    log_in(app, account).await
+}
+
+/// A request about the social account `uuid` with the session of the release server; signs in first where necessary. Only
+/// the active account can be meant: another one gets no answer.
+pub(crate) async fn own_account(app: &AppHandle, uuid: &str, what: Own) -> CmdResult<Result<Option<String>, Error>> {
+    let state = app.state::<AppState>();
+    let b = state.game.builds();
+    sign_in(app, false).await?;
+    let mut r = b.api.own(uuid, what).await;
+    if matches!(r, Err(Error::NotSignedIn)) {
+        sign_in(app, true).await?;
+        r = b.api.own(uuid, what).await;
+    }
+    Ok(r.map(|data| data.map(|d| String::from(Box::<str>::from(d)))))
 }
 
 /// The release server ends a session after an hour and when it restarts: signs in again as soon as something needs it.
@@ -407,42 +428,60 @@ pub fn stay_signed_in(app: &AppHandle) {
     app.state::<AppState>().game.builds().api.on_session_end(move || {
         let app = handle.clone();
         Box::pin(async move {
-            let list = app.state::<AppState>().accounts.list();
+            let state = app.state::<AppState>();
+            let b = state.game.builds();
+            let _one = b.signing_in.lock().await;
+            if b.api.signed_in() {
+                return; // somebody else was faster
+            }
+            let list = state.accounts.list();
             if let Some(account) = list.accounts.into_iter().find(|a| Some(&a.uuid) == list.active.as_ref()) {
                 log::info!("The session at the release server ended, signing in again");
-                log_in(&app, account).await;
+                let _ = log_in(&app, account).await; // the request that needed it says why it failed
             }
         })
     });
 }
 
-async fn log_in(app: &AppHandle, account: Account) {
+async fn log_in(app: &AppHandle, account: Account) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let b = state.game.builds();
+    let unreachable = || UiError { key: "social.error.unreachable".into(), args: Vec::new() };
+    let mut failed = unreachable();
     // a join of Lumora Social at the same moment replaces ours at Mojang: a second try is enough then
     for attempt in 1..=2 {
         let id = match b.api.challenge(&account.username).await {
             Ok(id) => id,
             Err(e) => {
                 log::warn!("Release server not available: {e}");
-                return;
+                return Err(unreachable());
             }
         };
         let joined = async {
-            crate::social::prove(app, &account.uuid, &id).await.map_err(|e| e.reason().key)?;
-            b.api.sign_in(&id, &account.uuid).await.map_err(|e| e.to_string())
+            crate::social::prove(app, &account.uuid, &id).await.map_err(|e| e.reason())?;
+            b.api.sign_in(&id, &account.uuid).await.map_err(|e| {
+                log::warn!("Release server: {e}");
+                match e {
+                    Error::NotAllowed => UiError { key: "social.server.account.not_verified".into(), args: vec![account.username.clone()] },
+                    _ => unreachable(),
+                }
+            })
         };
         match joined.await {
             Ok(permissions) => {
                 *lock(&b.access) = Some(Access { uuid: account.uuid, snapshot: permissions.iter().any(|p| p == SNAPSHOT_ACCESS) });
-                return;
+                return Ok(());
             }
-            Err(e) => log::warn!("Sign-in at the release server failed ({attempt}/2): {e}"),
+            Err(e) => {
+                log::warn!("Sign-in at the release server failed ({attempt}/2): {}", e.key);
+                failed = e;
+            }
         }
         if attempt == 1 {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     }
+    Err(failed)
 }
 
 fn changed(app: &AppHandle) {
@@ -535,7 +574,7 @@ pub fn builds_state(state: State<'_, AppState>) -> BuildsView {
 #[tauri::command]
 pub async fn builds_refresh(app: AppHandle, state: State<'_, AppState>) -> CmdResult<BuildsView> {
     let b = state.game.builds();
-    sign_in(&app).await;
+    let _ = sign_in(&app, false).await; // what everyone may see needs no account
     b.refresh(Channel::Production).await.map_err(explain)?;
     if b.snapshot_allowed() {
         b.refresh(Channel::Snapshot).await.map_err(explain)?;
@@ -551,7 +590,7 @@ pub async fn builds_auto(app: AppHandle, state: State<'_, AppState>) -> CmdResul
     let b = state.game.builds();
     let channel = b.channel(&state.game.config().0);
     if channel == Channel::Snapshot {
-        sign_in(&app).await;
+        let _ = sign_in(&app, false).await;
         if !b.snapshot_allowed() {
             return Ok(());
         }

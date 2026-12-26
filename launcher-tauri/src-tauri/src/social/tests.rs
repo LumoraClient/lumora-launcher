@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::client::{Client, End, Event, Join};
-use super::model::Profile;
+use super::account::{explain, readable};
+use super::model::{Deletion, Limits, Overview, Profile};
 use super::{Action, GroupFields, RoleFields};
 use crate::UiError;
 
@@ -191,7 +192,7 @@ async fn a_rejected_sign_in_waits_for_the_player() {
     let (c, _) = client(&url, "Alex", ALEX, join);
     until("rejected", || state(&c)["status"] == "rejected").await;
     assert_eq!(state(&c)["statusText"]["key"], "social.no_session");
-    assert_eq!(c.call(json!({"op": "x"})).await.unwrap_err().key, "social.error.not_connected");
+    assert_eq!(c.call(json!({"op": "x"})).await.unwrap_err().error.key, "social.error.not_connected");
     c.reconnect();
     until("asked again", || *asked.lock().unwrap() == 2).await;
     until("rejected again", || state(&c)["status"] == "rejected").await;
@@ -402,6 +403,97 @@ async fn notices_come_in_the_language_of_the_launcher() {
     c.close();
 }
 
+#[tokio::test]
+async fn limits_mute_and_deletion_come_from_the_server() {
+    let go = Arc::new(tokio::sync::Notify::new());
+    let g = go.clone();
+    let url = server(move |mut ws, n| {
+        let go = g.clone();
+        async move {
+            let hello = read(&mut ws).await;
+            assert_eq!((hello["op"].as_str(), &hello["caps"]), (Some("hello"), &json!(["account"])));
+            write(&mut ws, json!({"op": "challenge", "serverId": SERVER_ID})).await;
+            assert_eq!(read(&mut ws).await["op"], "login");
+            if n > 0 {
+                // an older server
+                write(&mut ws, json!({"op": "welcome"})).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                return;
+            }
+            let limits = json!({"message": 5, "groupName": 0, "groupDescription": "x", "friends": 10});
+            write(&mut ws, json!({"op": "welcome", "caps": ["account"], "limits": limits})).await;
+            assert_eq!(read(&mut ws).await["op"], "presence");
+            write(&mut ws, json!({"op": "account", "deletion": {"requested": 1, "due": 2}, "mutedUntil": -1})).await;
+            let m = read(&mut ws).await;
+            assert_eq!(m["text"], "12345");
+            write(&mut ws, json!({"op": "error", "rid": m["rid"], "code": "account.muted_until", "args": ["1798300000000"], "message": "x", "retryAfter": 4000})).await;
+            go.notified().await;
+            write(&mut ws, json!({"op": "account", "deletion": null, "mutedUntil": 77})).await;
+            go.notified().await;
+        }
+    })
+    .await;
+    let conv = super::rules::dm(ALEX, STEVE);
+    let (c, _) = client(&url, "Alex", ALEX, proven());
+    until("muted", || state(&c)["account"]["mutedUntil"] == -1).await;
+    assert_eq!(state(&c)["account"]["deletion"], json!({"requested": 1, "due": 2}));
+    assert_eq!(state(&c)["limits"], json!({"message": 5, "groupName": 32, "groupDescription": 300}), "nonsense is ignored");
+    c.send_message(&conv, "123456789");
+    until("refused", || chat(&c, &conv)["pending"][0]["error"].is_object()).await;
+    let refused = json!({"key": "social.server.account.muted_until", "args": ["1798300000000"], "retryAfter": 4000});
+    assert_eq!(chat(&c, &conv)["pending"][0]["error"], refused);
+    go.notify_one();
+    until("kept", || state(&c)["account"] == json!({"deletion": null, "mutedUntil": 77})).await;
+    c.set_deletion(Some(Deletion { requested: 3, due: 4 }));
+    assert_eq!(state(&c)["account"]["deletion"]["due"], 4);
+    go.notify_one();
+    until("lost", || state(&c)["status"] == "offline").await;
+    assert_eq!(state(&c)["account"]["mutedUntil"], 77, "still true without a connection");
+    c.reconnect();
+    until("online", || state(&c)["status"] == "online").await;
+    assert_eq!(state(&c)["account"], json!({"deletion": null, "mutedUntil": 0}));
+    assert_eq!(state(&c)["limits"]["message"], 500);
+    c.close();
+}
+
+#[test]
+fn unreasonable_limits_are_ignored() {
+    let read = |v: Value| Limits::read(Some(&v));
+    for v in [json!(null), json!([]), json!({"message": -1}), json!({"message": 1e9}), json!({"message": 4001}), json!({"message": "9"})] {
+        assert_eq!(read(v.clone()), Limits::default(), "{v}");
+    }
+    assert_eq!(read(json!({"message": 1000, "groupName": 40, "groupDescription": 500})), Limits { message: 1000, group_name: 40, group_description: 500 });
+}
+
+#[test]
+fn the_own_account_is_read_tolerantly() {
+    let o = json!({"uuid": ALEX, "name": "Alex", "rank": "team", "firstSeen": 5, "deletion": null, "sanctions": [
+        {"kind": "mute", "reason": "§cSpam\u{202e}", "issued": 1, "expires": 9}, {"kind": "ban", "reason": "x", "issued": 1, "expires": null}, {"kind": "newer"}]});
+    let me = serde_json::to_value(Overview::read(&o).unwrap()).unwrap();
+    assert_eq!((me["name"].as_str(), me["rank"].as_str(), me["firstSeen"].as_i64()), (Some("Alex"), Some("team"), Some(5)));
+    assert_eq!(me["sanctions"], json!([{"kind": "mute", "reason": "Spam", "issued": 1, "expires": 9}, {"kind": "ban", "reason": "x", "issued": 1, "expires": 0}]));
+    assert!(Overview::read(&json!({"name": "Alex"})).is_none());
+}
+
+#[test]
+fn refusals_of_the_rest_api_have_a_text() {
+    let refused = |code: &str, retry_after| explain(lumora_builds::Error::Refused { code: code.into(), args: vec![], retry_after });
+    let e = refused("rate_limited", Some(90));
+    assert_eq!((e.error, e.retry_after), (plain("social.server.rate_limited"), 90_000));
+    assert_eq!(refused("rate_limited", Some(u64::MAX)).retry_after, 0);
+    let e = refused("of_a_newer_server", None).error;
+    assert_eq!((e.key.as_str(), e.args), ("social.account.error.refused", vec!["of_a_newer_server".to_string()]));
+    assert_eq!(explain(lumora_builds::Error::NotFound).error.key, "social.account.error.unsupported");
+}
+
+#[test]
+fn an_export_is_readable_and_unchanged() {
+    let json = r#"{"b":[1, {"x":"a\"{,: \\"}],"a":{ },"e":[],"n":null}"#;
+    let out = String::from_utf8(readable(json)).unwrap();
+    assert_eq!(out, "{\n  \"b\": [\n    1,\n    {\n      \"x\": \"a\\\"{,: \\\\\"\n    }\n  ],\n  \"a\": {},\n  \"e\": [],\n  \"n\": null\n}\n");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), serde_json::from_str::<Value>(json).unwrap());
+}
+
 /// The server's list is the measure: a new code there needs its texts here.
 #[test]
 fn every_code_of_the_server_has_a_text() {
@@ -427,10 +519,14 @@ fn every_code_of_the_server_has_a_text() {
 
 #[test]
 fn actions_are_cleaned_before_sending() {
-    let e = Action::AddFriend { name: "no name".into() }.request().unwrap_err();
+    let limits = Limits::default();
+    let e = Action::AddFriend { name: "no name".into() }.request(&limits).unwrap_err();
     assert_eq!(e.key, "social.error.invalid_name");
     let a: Action = serde_json::from_value(json!({"do": "createGroup", "group": {"name": " A\nB ", "description": "x", "icon": "nope", "color": 1}})).unwrap();
-    assert_eq!(a.request().unwrap(), json!({"op": "group.create", "name": "A B", "description": "x", "icon": "circle", "color": 0x18B4CC}));
+    assert_eq!(a.request(&limits).unwrap(), json!({"op": "group.create", "name": "A B", "description": "x", "icon": "circle", "color": 0x18B4CC}));
+    let group = GroupFields { name: "abcdef".into(), description: "abcdef".into(), icon: "flag".into(), color: 0 };
+    let short = Action::CreateGroup { group }.request(&Limits { group_name: 3, group_description: 4, ..limits }).unwrap();
+    assert_eq!((short["name"].as_str(), short["description"].as_str()), (Some("abc"), Some("abcd")));
     assert_eq!(super::shortened(&"ä".repeat(200)).chars().count(), 119);
 }
 
@@ -442,7 +538,7 @@ async fn real_server() {
     let (steve, seen) = client(&url, "Steve", STEVE, proven());
     until("both online", || state(&alex)["status"] == "online" && state(&steve)["status"] == "online").await;
     let act = |c: &Arc<Client>, a: Action| {
-        let (c, body) = (c.clone(), a.request().unwrap());
+        let (c, body) = (c.clone(), a.request(&c.limits()).unwrap());
         async move { c.call(body).await }
     };
     act(&alex, Action::AddFriend { name: "Steve".into() }).await.unwrap();
@@ -464,7 +560,7 @@ async fn real_server() {
     let roles = state(&steve)["groups"][0]["roles"].clone();
     assert_eq!((roles[0]["id"].as_str(), roles[1]["name"].as_str(), roles[2]["id"].as_str()), (Some("owner"), Some("Stratege"), Some("member")));
     let denied = act(&steve, Action::DeleteGroup { id: id.clone() }).await.unwrap_err();
-    assert_eq!(denied.key, "social.server.group.owner_delete");
+    assert_eq!(denied.error.key, "social.server.group.owner_delete");
     act(&steve, Action::Mute { conv: format!("g:{id}"), muted: true }).await.unwrap();
     until("muted", || state(&steve)["conversations"][format!("g:{id}")]["muted"] == true).await;
     act(&alex, Action::DeleteGroup { id }).await.unwrap();

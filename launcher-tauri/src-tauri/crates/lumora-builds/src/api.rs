@@ -71,11 +71,16 @@ struct SignedManifest {
 /// Signs the same account in again, with [`ReleaseApi::challenge`] and [`ReleaseApi::sign_in`].
 type Renew = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
-/// The session of the signed-in account. The server ends it after an hour, and when it restarts.
+/// The session of the signed-in account. The server ends it after an hour, and when it restarts. No `Debug`: the token
+/// must not get into a log.
 #[derive(Clone, PartialEq)]
 enum Session {
     None,
-    Active(String),
+    Active {
+        token: String,
+        /// Whose session it is, as [`ReleaseApi::sign_in`] knew it.
+        account: Option<String>,
+    },
     /// Refused by the server: what needs a permission has to sign in again.
     Ended,
 }
@@ -102,7 +107,7 @@ impl ReleaseApi {
 
     /// The short-lived session of the signed-in account; none: only what everyone may see.
     pub fn set_token(&self, token: Option<String>) {
-        *self.session.write().unwrap_or_else(|e| e.into_inner()) = token.map_or(Session::None, Session::Active);
+        *self.session.write().unwrap_or_else(|e| e.into_inner()) = token.map_or(Session::None, |token| Session::Active { token, account: None });
     }
 
     /// How to sign in again when the session ended. Only the first call counts.
@@ -114,6 +119,26 @@ impl ReleaseApi {
         self.session.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Whether there is a session the server has not refused yet.
+    pub fn signed_in(&self) -> bool {
+        matches!(self.session(), Session::Active { .. })
+    }
+
+    pub(crate) fn token_of(&self, uuid: &str) -> Option<String> {
+        match self.session() {
+            Session::Active { token, account: Some(a) } if same_uuid(&a, uuid) => Some(token),
+            _ => None,
+        }
+    }
+
+    /// The server refused this token; another request may have signed in again meanwhile.
+    pub(crate) fn session_refused(&self, refused: &str) {
+        let mut now = self.session.write().unwrap_or_else(|e| e.into_inner());
+        if matches!(&*now, Session::Active { token, .. } if token == refused) {
+            *now = Session::Ended;
+        }
+    }
+
     /// Whether there is a session again after it ended.
     async fn renewed(&self) -> bool {
         let Some(renew) = self.renew.get() else { return false };
@@ -121,7 +146,7 @@ impl ReleaseApi {
         if self.session() == Session::Ended {
             renew().await;
         }
-        matches!(self.session(), Session::Active(_))
+        self.signed_in()
     }
 
     async fn get(&self, path: &str, from: u64) -> Result<reqwest::Response> {
@@ -130,8 +155,8 @@ impl ReleaseApi {
         loop {
             let session = self.session();
             let mut r = self.http.get(url.clone());
-            if let Session::Active(t) = &session {
-                r = r.bearer_auth(t);
+            if let Session::Active { token, .. } = &session {
+                r = r.bearer_auth(token);
             }
             if from > 0 {
                 r = r.header(RANGE, format!("bytes={from}-"));
@@ -140,12 +165,8 @@ impl ReleaseApi {
             if res.status().as_u16() == 401 {
                 match session {
                     // what everyone may see still works without a session
-                    Session::Active(_) => {
-                        let mut now = self.session.write().unwrap_or_else(|e| e.into_inner());
-                        // another request may have signed in again meanwhile
-                        if *now == session {
-                            *now = Session::Ended;
-                        }
+                    Session::Active { token, .. } => {
+                        self.session_refused(&token);
                         continue;
                     }
                     Session::Ended if !tried => {
@@ -180,18 +201,23 @@ impl ReleaseApi {
     /// Finishes the sign-in after the join; the session is used from now on. Returns the permissions of the account.
     pub async fn sign_in(&self, server_id: &str, uuid: &str) -> Result<Vec<String>> {
         #[derive(Deserialize)]
-        struct Session {
+        struct Started {
             token: String,
             permissions: Vec<String>,
         }
-        let s: Session = self.post("session", &serde_json::json!({ "serverId": server_id, "uuid": uuid })).await?;
-        self.set_token(Some(s.token));
+        let s: Started = self.post("session", &serde_json::json!({ "serverId": server_id, "uuid": uuid })).await?;
+        let session = Session::Active { token: s.token, account: Some(uuid.into()) };
+        *self.session.write().unwrap_or_else(|e| e.into_inner()) = session;
         Ok(s.permissions)
     }
 
-    async fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: &serde_json::Value) -> Result<T> {
+    pub(crate) fn request(&self, method: reqwest::Method, path: &str) -> Result<reqwest::RequestBuilder> {
         let url = self.base.join(path).map_err(|e| Error::Network(e.to_string()))?;
-        read(check(send(self.http.post(url).json(body)).await?)?).await
+        Ok(self.http.request(method, url))
+    }
+
+    async fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: &serde_json::Value) -> Result<T> {
+        read(check(send(self.request(reqwest::Method::POST, path)?.json(body)).await?)?).await
     }
 
     async fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -200,19 +226,23 @@ impl ReleaseApi {
 }
 
 /// Waits for the start of the answer at most 30 seconds; a file itself may take longer.
-async fn send(r: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+pub(crate) async fn send(r: reqwest::RequestBuilder) -> Result<reqwest::Response> {
     Ok(tokio::time::timeout(Duration::from_secs(30), r.send()).await.map_err(|_| Error::Network("no answer".into()))??)
 }
 
-async fn read<T: serde::de::DeserializeOwned>(mut res: reqwest::Response) -> Result<T> {
+async fn read<T: serde::de::DeserializeOwned>(res: reqwest::Response) -> Result<T> {
+    serde_json::from_slice(&body(res, MAX_ANSWER).await?).map_err(Error::unreadable)
+}
+
+pub(crate) async fn body(mut res: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(20), res.chunk()).await.map_err(|_| Error::Network("no answer".into()))?? {
-        body.extend_from_slice(&chunk);
-        if body.len() > MAX_ANSWER {
+        if body.len() + chunk.len() > max {
             return Err(Error::Network("the answer is too large".into()));
         }
+        body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|e| Error::Network(e.to_string()))
+    Ok(body)
 }
 
 impl ReleaseApi {
@@ -250,8 +280,18 @@ impl ReleaseApi {
 fn check(r: reqwest::Response) -> Result<reqwest::Response> {
     match r.status().as_u16() {
         200 | 206 => Ok(r),
-        401 | 403 => Err(Error::NotAllowed),
-        404 => Err(Error::NotFound),
-        s => Err(Error::Http(s)),
+        s => Err(by_status(s)),
     }
+}
+
+pub(crate) fn by_status(status: u16) -> Error {
+    match status {
+        401 | 403 => Error::NotAllowed,
+        404 => Error::NotFound,
+        s => Error::Http(s),
+    }
+}
+
+fn same_uuid(a: &str, b: &str) -> bool {
+    a.replace('-', "").eq_ignore_ascii_case(&b.replace('-', ""))
 }

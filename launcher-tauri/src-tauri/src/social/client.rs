@@ -20,7 +20,9 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_util::sync::CancellationToken;
 
-use super::model::{flag, list, num, text, ChatMessage, Conversation, Friend, FriendRequest, Group, Presence, Profile};
+use super::model::{
+    flag, list, num, text, Account, ChatMessage, Conversation, Deletion, Failure, Friend, FriendRequest, Group, Limits, Presence, Profile,
+};
 use super::rules;
 use crate::UiError;
 
@@ -32,7 +34,7 @@ const MAX_MESSAGE: usize = 4_000_000;
 /// Official Mojang session join for the server id of this login.
 pub type Join = Box<dyn Fn(String) -> BoxFuture<'static, Result<(), End>> + Send + Sync>;
 type Listener = Box<dyn Fn(&Client, &Event) + Send + Sync>;
-type Answer = oneshot::Sender<Result<Value, UiError>>;
+type Answer = oneshot::Sender<Result<Value, Failure>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,7 +57,7 @@ pub enum Event {
     #[serde(skip)]
     Message(ChatMessage),
     Notice { notice: UiError },
-    Error { error: UiError },
+    Error { error: Failure },
 }
 
 /// A message typed here and not yet confirmed by the server.
@@ -66,13 +68,15 @@ pub struct Pending {
     pub conv: String,
     pub text: String,
     pub at: i64,
-    pub error: Option<UiError>,
+    pub error: Option<Failure>,
 }
 
 struct State {
     status: Status,
     status_text: Option<UiError>,
     me: Profile,
+    account: Account,
+    limits: Limits,
     friends: HashMap<String, Friend>,
     requests: Vec<FriendRequest>,
     request_policy: &'static str,
@@ -85,7 +89,7 @@ struct State {
     /// The request a conversation waits for.
     loading: HashMap<String, i64>,
     /// Why the first page of a conversation is missing.
-    failed: HashMap<String, UiError>,
+    failed: HashMap<String, Failure>,
     pending: Vec<Pending>,
     focused: Option<String>,
 }
@@ -98,6 +102,8 @@ pub struct Snapshot {
     status_text: Option<UiError>,
     server: String,
     me: Profile,
+    account: Account,
+    limits: Limits,
     /// Online first (in game before launcher), then by name.
     friends: Vec<Friend>,
     requests: Vec<FriendRequest>,
@@ -117,7 +123,7 @@ pub struct Chat {
     complete: bool,
     loaded: bool,
     /// The server refused the first page.
-    error: Option<UiError>,
+    error: Option<Failure>,
 }
 
 /// Why a connection ended or could not be proven.
@@ -149,13 +155,18 @@ fn error(key: &str) -> UiError {
     UiError { key: key.into(), args: Vec::new() }
 }
 
+/// The launcher's own text for a code of the server.
+pub fn code_text<'a>(code: &str, args: impl IntoIterator<Item = &'a str>) -> Option<UiError> {
+    let key = format!("social.server.{code}");
+    crate::i18n::known(&key).then(|| UiError { key, args: args.into_iter().map(|a| rules::clean(a, 200, false)).collect() })
+}
+
 /// What the server says to the player: the launcher's own text for its code, else (older server, or a code of a newer
 /// one) the plain text in `key`.
 fn server_text(o: &Value, key: &str) -> Option<UiError> {
-    let known = format!("social.server.{}", text(o, "code"));
-    if crate::i18n::known(&known) {
-        let args = list(o, "args", |a| Some(rules::clean(a.as_str().unwrap_or(""), 200, false)));
-        return Some(UiError { key: known, args });
+    let args = o.get("args").and_then(Value::as_array).into_iter().flatten().map(|a| a.as_str().unwrap_or(""));
+    if let Some(known) = code_text(text(o, "code"), args) {
+        return Some(known);
     }
     let s = rules::clean(text(o, key), 200, false);
     (!s.is_empty()).then(|| UiError { key: "error.plain".into(), args: vec![s] })
@@ -204,6 +215,8 @@ impl Client {
                 status: Status::Offline,
                 status_text: None,
                 me: profile.clone(),
+                account: Account::default(),
+                limits: Limits::default(),
                 friends: HashMap::new(),
                 requests: Vec::new(),
                 request_policy: "everyone",
@@ -338,7 +351,7 @@ impl Client {
         let (mut sink, mut stream) = ws.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         *self.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-        self.send(json!({"op": "hello", "v": rules::PROTOCOL, "profile": self.profile, "client": "launcher", "version": crate::VERSION}));
+        self.send(json!({"op": "hello", "v": rules::PROTOCOL, "profile": self.profile, "client": "launcher", "version": crate::VERSION, "caps": rules::CAPS}));
         let mut joins = FuturesUnordered::new();
         let mut seen = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -404,7 +417,7 @@ impl Client {
     }
 
     /// Sends a request right away; the answer comes through [`Client::answer`].
-    fn request(&self, rid: i64, mut body: Value) -> oneshot::Receiver<Result<Value, UiError>> {
+    fn request(&self, rid: i64, mut body: Value) -> oneshot::Receiver<Result<Value, Failure>> {
         body["rid"] = rid.into();
         let (tx, rx) = oneshot::channel();
         self.calls().insert(rid, tx);
@@ -414,21 +427,21 @@ impl Client {
         rx
     }
 
-    async fn answer(&self, rid: i64, rx: oneshot::Receiver<Result<Value, UiError>>) -> Result<Value, UiError> {
+    async fn answer(&self, rid: i64, rx: oneshot::Receiver<Result<Value, Failure>>) -> Result<Value, Failure> {
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
             Ok(Ok(r)) => r,
-            Ok(Err(_)) => Err(error("social.error.disconnected")),
+            Ok(Err(_)) => Err(error("social.error.disconnected").into()),
             Err(_) => {
                 self.calls().remove(&rid);
-                Err(error("social.error.no_answer"))
+                Err(error("social.error.no_answer").into())
             }
         }
     }
 
     /// Sends a request and waits for the server's answer.
-    pub async fn call(&self, body: Value) -> Result<Value, UiError> {
+    pub async fn call(&self, body: Value) -> Result<Value, Failure> {
         if self.status() != Status::Online {
-            return Err(error("social.error.not_connected"));
+            return Err(error("social.error.not_connected").into());
         }
         let rid = self.next_rid();
         let rx = self.request(rid, body);
@@ -462,6 +475,11 @@ impl Client {
                     self.state().me = me;
                     self.fire(Event::State);
                 }
+            }
+            // a deletion that was asked for, a mute; comes after `welcome` and with every change
+            "account" => {
+                self.state().account = Account::read(&o);
+                self.fire(Event::State);
             }
             "friends" => {
                 self.state().friends = by_uuid(list(&o, "friends", Friend::read));
@@ -528,7 +546,9 @@ impl Client {
             }
             op @ ("ok" | "error") => {
                 let call = self.calls().remove(&num(&o, "rid"));
-                let failed = (op == "error").then(|| server_text(&o, "message").unwrap_or_else(|| error("common.failed")));
+                let failed = (op == "error").then(|| {
+                    Failure::new(server_text(&o, "message").unwrap_or_else(|| error("common.failed")), num(&o, "retryAfter"))
+                });
                 match (call, failed) {
                     (Some(tx), Some(e)) => drop(tx.send(Err(e))),
                     (Some(tx), None) => drop(tx.send(Ok(o))),
@@ -548,6 +568,11 @@ impl Client {
             if let Some(me) = o.get("self").and_then(Profile::read) {
                 s.me = me;
             }
+            // `account` follows, until then the last word counts; an older server says nothing about it
+            if !o.get("caps").and_then(Value::as_array).is_some_and(|c| c.iter().any(|c| c == "account")) {
+                s.account = Account::default();
+            }
+            s.limits = Limits::read(o.get("limits"));
             s.friends = by_uuid(list(o, "friends", Friend::read));
             s.requests = list(o, "requests", FriendRequest::read);
             s.apply_settings(o);
@@ -626,7 +651,7 @@ impl Client {
 
     /// Sends a message; it stays pending until the server confirms it (also across a reconnect).
     pub fn send_message(self: &Arc<Self>, conv: &str, text: &str) {
-        let text = rules::clean(text, rules::MESSAGE_MAX, true);
+        let text = rules::clean(text, self.limits().message, true);
         if text.is_empty() {
             return;
         }
@@ -693,7 +718,7 @@ impl Client {
     }
 
     /// The request for a page is over; one that was answered with the page is no longer known here.
-    fn history_ended(&self, conv: &str, rid: i64, refused: Option<UiError>) {
+    fn history_ended(&self, conv: &str, rid: i64, refused: Option<Failure>) {
         let error = {
             let mut s = self.state();
             if s.loading.get(conv) != Some(&rid) {
@@ -750,6 +775,31 @@ impl Client {
 
     // ---- state
 
+    pub fn uuid(&self) -> &str {
+        &self.profile.uuid
+    }
+
+    /// The own name as the page shows it.
+    pub fn name(&self) -> String {
+        self.state().me.name.clone()
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.state().limits
+    }
+
+    /// What the REST API said about a deletion: a banned account has no connection that would tell.
+    pub fn set_deletion(&self, deletion: Option<Deletion>) {
+        {
+            let mut s = self.state();
+            if s.account.deletion == deletion {
+                return;
+            }
+            s.account.deletion = deletion;
+        }
+        self.fire(Event::State);
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let s = self.state();
         let mut friends: Vec<Friend> = s.friends.values().cloned().collect();
@@ -764,6 +814,8 @@ impl Client {
             status_text: s.status_text.clone(),
             server: self.server.clone(),
             me: s.me.clone(),
+            account: s.account,
+            limits: s.limits,
             friends,
             requests: s.requests.clone(),
             groups,

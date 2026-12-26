@@ -1,0 +1,109 @@
+//! The REST API about the own social account (`/api/v1/me`). It lives here because it uses the session of the release
+//! server; the answers belong to the caller.
+
+use std::time::Duration;
+
+use reqwest::Method;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+use crate::api::{body, by_status, send, ReleaseApi};
+use crate::error::{Error, Result};
+
+const MAX_ERROR: usize = 64 << 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Own {
+    /// Name, rank, punishments, a deletion that was asked for.
+    Overview,
+    /// Everything the server stores about the account.
+    Export,
+    /// Asks for the deletion.
+    Delete,
+    /// Keeps the account after all.
+    Keep,
+}
+
+impl Own {
+    fn route(self) -> (Method, &'static str) {
+        match self {
+            Own::Overview => (Method::GET, "me"),
+            Own::Export => (Method::GET, "me/export"),
+            Own::Delete => (Method::DELETE, "me"),
+            Own::Keep => (Method::POST, "me/restore"),
+        }
+    }
+
+    /// Size of the answer at most, and the time for all of it.
+    fn limits(self) -> (usize, Duration) {
+        match self {
+            Own::Export => (64 << 20, Duration::from_secs(600)),
+            _ => (1 << 20, Duration::from_secs(45)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    data: Option<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct Refusal {
+    error: Reason,
+}
+
+#[derive(Deserialize)]
+struct Reason {
+    code: String,
+    #[serde(default)]
+    args: Vec<serde_json::Value>,
+}
+
+impl ReleaseApi {
+    /// Asks about the account `uuid`, only with a session of exactly this account: another one may be active by now.
+    /// [`Error::NotSignedIn`] means that [`ReleaseApi::sign_in`] is needed first. The data is None when the server did
+    /// what was asked but its answer says nothing readable.
+    pub async fn own(&self, uuid: &str, what: Own) -> Result<Option<Box<RawValue>>> {
+        let (max, time) = what.limits();
+        tokio::time::timeout(time, self.ask(uuid, what, max)).await.map_err(|_| Error::Network("no answer".into()))?
+    }
+
+    async fn ask(&self, uuid: &str, what: Own, max: usize) -> Result<Option<Box<RawValue>>> {
+        let token = self.token_of(uuid).ok_or(Error::NotSignedIn)?;
+        let (method, path) = what.route();
+        let res = send(self.request(method, path)?.bearer_auth(&token)).await?;
+        match res.status().as_u16() {
+            200..=299 => {}
+            401 => {
+                self.session_refused(&token);
+                return Err(Error::NotSignedIn);
+            }
+            _ => return Err(refusal(res).await),
+        }
+        let answer = body(res, max).await.and_then(|b| serde_json::from_slice::<Answer>(&b).map_err(Error::unreadable));
+        match (answer, what) {
+            // done on the server, whatever became of the answer
+            (Err(_), Own::Delete | Own::Keep) => Ok(None),
+            (answer, _) => Ok(answer?.data),
+        }
+    }
+}
+
+/// Why the server refused; one that does not know the route (older) or a proxy only has a status.
+async fn refusal(res: reqwest::Response) -> Error {
+    let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok());
+    let by_status = by_status(res.status().as_u16());
+    let Ok(raw) = body(res, MAX_ERROR).await else { return by_status };
+    match serde_json::from_slice::<Refusal>(&raw) {
+        Ok(Refusal { error: Reason { code, args } }) if valid_code(&code) => {
+            let args = args.into_iter().map(|a| a.as_str().map_or_else(|| a.to_string(), Into::into)).collect();
+            Error::Refused { code, args, retry_after: wait }
+        }
+        _ => by_status,
+    }
+}
+
+fn valid_code(code: &str) -> bool {
+    (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_'))
+}

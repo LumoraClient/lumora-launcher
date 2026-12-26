@@ -46,11 +46,22 @@ export function th(key: string, ...args: (string | number)[]): string {
   return t(key, ...args.map((a) => escapeHtml(String(a))));
 }
 
-/** Text of an error from Rust. */
+/** "27. Dez. 2026, 18:30" in the local time. */
+export const dateTime = (ms: number) =>
+  new Date(ms).toLocaleString(language.replace("_", "-"), { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+
+/** Errors whose argument is a point in time (epoch ms). */
+const WITH_TIME = new Set(["social.server.account.muted_until"]);
+
+/** Text of an error from Rust; with the waiting time where the server named one. */
 export function te(e: unknown, fallback = "common.failed"): string {
   if (typeof e === "object" && e !== null && typeof (e as { key?: unknown }).key === "string") {
-    const err = e as { key: string; args?: string[] };
-    return t(err.key, ...(err.args ?? []));
+    const err = e as { key: string; args?: string[]; retryAfter?: number };
+    const args = err.args ?? [];
+    const text = t(err.key, ...(WITH_TIME.has(err.key) ? args.map((a) => (/^\d{1,15}$/.test(a) ? dateTime(Number(a)) : a)) : args));
+    if (!err.retryAfter) return text;
+    const seconds = Math.ceil(err.retryAfter / 1000);
+    return `${text} ${seconds < 120 ? tn("social.retry_after.seconds", seconds) : tn("social.retry_after.minutes", Math.ceil(seconds / 60))}`;
   }
   return t(fallback);
 }

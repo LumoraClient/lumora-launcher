@@ -4,6 +4,7 @@
 //! joining a server); the token goes only there and is never logged. The web view gets a snapshot of the state and
 //! `social` events; parties stay a matter of the game, as before.
 
+pub mod account;
 mod client;
 mod model;
 mod rules;
@@ -19,7 +20,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{toast, AppState, UiError};
 use client::{Chat, Client, End, Event, Snapshot, Status};
-use model::Profile;
+use model::{Failure, Limits, Profile};
 
 /// The Lumora backend every client connects to (TLS, Let's Encrypt certificate).
 const OFFICIAL: &str = "wss://lumora.jardateien.de/";
@@ -267,10 +268,10 @@ pub enum Action {
 }
 
 impl Action {
-    fn request(self) -> CmdResult<Value> {
+    fn request(self, limits: &Limits) -> CmdResult<Value> {
         let group = |mut body: Value, g: GroupFields| {
-            body["name"] = rules::clean(&g.name, rules::GROUP_NAME_MAX, false).into();
-            body["description"] = rules::clean(&g.description, rules::GROUP_DESCRIPTION_MAX, true).into();
+            body["name"] = rules::clean(&g.name, limits.group_name, false).into();
+            body["description"] = rules::clean(&g.description, limits.group_description, true).into();
             body["icon"] = rules::icon(&g.icon).into();
             body["color"] = rules::color(g.color).into();
             body
@@ -316,7 +317,8 @@ impl Action {
 
 /// Runs an action and waits for the server's answer; the id of a new group, else None.
 #[tauri::command]
-pub async fn social_action(state: State<'_, AppState>, action: Action) -> CmdResult<Option<String>> {
-    let answer = state.social.online()?.call(action.request()?).await?;
+pub async fn social_action(state: State<'_, AppState>, action: Action) -> Result<Option<String>, Failure> {
+    let client = state.social.online()?;
+    let answer = client.call(action.request(&client.limits())?).await?;
     Ok(answer.get("id").and_then(Value::as_str).filter(|i| rules::id(i, 24)).map(str::to_string))
 }

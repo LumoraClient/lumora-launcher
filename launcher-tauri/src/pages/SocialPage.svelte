@@ -1,14 +1,13 @@
 <script lang="ts">
   // "Freunde" page (SocialPage.java): friends with their live status and requests, groups with roles, direct and group
   // chat. Three columns as in the game: list | information about the group or friend (can be hidden) | chat.
-  import { onMount } from "svelte";
-  import { t, te, tn } from "../lib/i18n";
+  import { onMount, tick } from "svelte";
+  import { dateTime, t, te, tn } from "../lib/i18n";
   import { settings } from "../lib/settings";
   import {
     canManage,
     COLORS,
     listText,
-    MESSAGE_MAX,
     presenceColor,
     presenceText,
     sharedServer,
@@ -22,6 +21,7 @@
   import Icon from "../components/Icon.svelte";
   import ChatView from "../components/social/ChatView.svelte";
   import PlayerFace from "../components/social/PlayerFace.svelte";
+  import SocialAccount from "../components/social/SocialAccount.svelte";
   import SocialDialog, { type SocialForm } from "../components/social/SocialDialog.svelte";
   import SocialInfo from "../components/social/SocialInfo.svelte";
   import SocialRow, { type RowAction } from "../components/social/SocialRow.svelte";
@@ -38,11 +38,17 @@
   let chatView = $state<ChatView>();
   let input = $state<HTMLInputElement>();
   let shareServer = $state(true);
+  /** "Konto behalten" was pressed; its error. */
+  let keeping = $state(false);
+  let keepError = $state("");
 
   onMount(() => {
     social.show(true);
     settings.get().then((s) => (shareServer = s.values.socialShareServer)).catch(() => {});
-    return () => social.show(false);
+    return () => {
+      social.show(false);
+      social.showAccount(false);
+    };
   });
 
   const s = $derived(social.state);
@@ -50,6 +56,9 @@
   const partner = $derived(social.selected ? social.other(social.selected) : "");
   const infoShown = $derived(social.infoWanted && !!social.selected && width >= INFO_FROM);
   const draft = $derived((social.selected && social.drafts[social.selected]) || "");
+  const messageMax = $derived(s?.limits.message ?? 0);
+  const deletion = $derived(s?.account.deletion ?? null);
+  const banned = $derived(s?.status === "rejected" && s.statusText?.key === "social.server.account.banned");
 
   const connection = $derived.by(() => {
     if (!s) return { text: "", color: "" };
@@ -67,8 +76,25 @@
   });
 
   function select(conv: string) {
-    social.select(conv);
+    social.select(conv); // first: the chat from before is not read just because the account closes
+    closeAccount();
+  }
+
+  async function closeAccount() {
+    social.showAccount(false);
+    await tick();
     input?.focus();
+  }
+
+  async function keepAccount() {
+    keeping = true;
+    keepError = "";
+    try {
+      await social.keepAccount();
+    } catch (e) {
+      keepError = te(e);
+    }
+    keeping = false;
   }
 
   function setDraft(text: string) {
@@ -77,7 +103,7 @@
 
   function send(e: SubmitEvent) {
     e.preventDefault();
-    if (!social.selected || !draft.trim()) return;
+    if (!social.selected || !draft.trim() || social.mutedUntil) return;
     if (partner && !social.friend(partner)) {
       social.say(t("social.friends_only"));
       return;
@@ -97,7 +123,7 @@
         const id = await social.act({ do: "createGroup", group });
         if (id) {
           await social.refresh();
-          social.select(`g:${id}`);
+          select(`g:${id}`);
         }
       },
     };
@@ -150,6 +176,8 @@
   function settingsMenu(): MenuEntry[] {
     if (!s) return [];
     return [
+      { icon: "info", text: t("social.account.title"), action: () => social.showAccount(true) },
+      "separator",
       {
         icon: "user",
         text: t("social.status_mode"),
@@ -201,6 +229,10 @@
   </div>
 {/snippet}
 
+{#snippet toast()}
+  {#if social.toast}<div class="toast" role="status">{social.toast}</div>{/if}
+{/snippet}
+
 {#if !s}
   <div class="signin">
     <div class="page-title">{t("social.title")}</div>
@@ -212,149 +244,184 @@
     </div>
   </div>
 {:else}
-  <div class="social" bind:clientWidth={width}>
-    <div class="side card">
-      <div class="lists">
-        {@render caption(t("social.friends"), "user_plus", t("social.add_friend"), () => (form = { kind: "friend" }))}
-        <div role="list">
-          {#each s.requests as r (r.uuid)}
-            <SocialRow
-              title={r.name}
-              subtitle={r.incoming ? t("social.request.incoming") : t("social.request.outgoing")}
-              tip={r.incoming ? t("social.request.incoming") : t("social.request.outgoing")}
-              subtitleColor={r.incoming ? "var(--accent-hover)" : "var(--muted)"}
-              actions={[
-                ...(r.incoming
-                  ? [{ icon: "check" as const, tip: t("social.request.accept"), color: "var(--ok)", run: () => social.run({ do: "acceptFriend", uuid: r.uuid }) }]
-                  : []),
-                {
-                  icon: "x",
-                  tip: r.incoming ? t("social.request.decline") : t("social.request.withdraw"),
-                  color: "var(--fail)",
-                  run: () => social.run({ do: "declineFriend", uuid: r.uuid }),
-                },
-              ]}>
-              {#snippet picture()}<PlayerFace uuid={r.uuid} name={r.name} size={40} />{/snippet}
-            </SocialRow>
-          {/each}
-          {#each s.friends as f (f.uuid)}
-            {@const conv = social.dm(f.uuid)}
-            {@const online = f.presence.state !== "offline"}
-            <SocialRow
-              title={f.name}
-              rank={f.rank}
-              titleColor={online ? presenceColor(f.presence) : "var(--text)"}
-              subtitle={listText(f.presence)}
-              strong={sharedServer(f.presence) ?? ""}
-              subtitleColor={online ? "var(--muted)" : "#6b7280"}
-              selected={social.selected === conv}
-              badge={social.unread(conv)}
-              actions={rowActions(f)}
-              onclick={() => select(conv)}
-              onmenu={(x, y) => (menu = { x, y, entries: friendMenu(f) })}>
-              {#snippet picture()}<PlayerFace uuid={f.uuid} name={f.name} size={40} presence={f.presence} />{/snippet}
-            </SocialRow>
-          {/each}
-        </div>
-        {#if s.friends.length === 0 && s.requests.length === 0}
-          <div class="empty">{social.online ? t("social.no_friends") : t("social.not_connected")}</div>
-        {/if}
-        <div class="gap"></div>
-        {@render caption(t("social.groups"), "plus", t("social.group.create"), createGroup)}
-        <div role="list">
-          {#each s.groups as g (g.id)}
-            {@const muted = social.muted(g.conv)}
-            <SocialRow
-              title={g.name}
-              subtitle={tn("social.members", g.members.length) + (muted ? ` · ${t("social.muted")}` : "")}
-              selected={social.selected === g.conv}
-              badge={muted ? 0 : social.unread(g.conv)}
-              onclick={() => select(g.conv)}>
-              {#snippet picture()}<Symbol icon={g.icon} color={g.color} size={40} />{/snippet}
-            </SocialRow>
-          {/each}
-        </div>
-        {#if s.groups.length === 0}<div class="empty">{t("social.no_groups")}</div>{/if}
+  <div class="page">
+    {#if banned && s.statusText}
+      <div class="notice card">
+        <Icon kind="lock" size={20} color="var(--fail)" />
+        <div class="grow" role="status">{te(s.statusText)} {t("social.account.banned.hint")}</div>
+        {#if !social.accountOpen}<button onclick={() => social.showAccount(true)}>{t("social.account.title")}</button>{/if}
       </div>
-      <div class="self">
-        <SocialRow
-          title={s.me.name}
-          rank={s.me.rank}
-          subtitle={connection.text}
-          subtitleColor={connection.color}
-          tip={connection.text}
-          actions={[
-            ...(s.status === "rejected" || s.status === "offline"
-              ? [{ icon: "refresh" as const, tip: t("social.reconnect"), color: "var(--text)", run: () => social.reconnect() }]
-              : []),
-            { icon: "sliders", tip: t("social.settings"), color: "var(--text)", run: (e) => menuAt(e, settingsMenu()) },
-          ]}>
-          {#snippet picture()}
-            <PlayerFace uuid={s.me.uuid} name={s.me.name} size={40} presence={{ state: social.online ? "launcher" : "offline", detail: "", version: "", mode: "online" }} />
-          {/snippet}
-        </SocialRow>
-      </div>
-    </div>
-
-    {#if infoShown}
-      <SocialInfo onselect={select} onjoin={join} onform={(f) => (form = f)} onmenu={menuAt} />
     {/if}
-
-    <div class="chat card">
-      <div class="head">
-        {#if social.selected && (group || partner)}
-          {@const presence = social.presenceOf(partner)}
-          <div class="who" role="list">
-            <SocialRow
-              title={group ? group.name : social.nameOf(partner)}
-              rank={group ? "" : (social.friend(partner)?.rank ?? "")}
-              subtitle={group ? tn("social.members", group.members.length) : presenceText(presence)}
-              height={48}>
-              {#snippet picture()}
-                {#if group}
-                  <Symbol icon={group.icon} color={group.color} size={42} />
-                {:else}
-                  <PlayerFace uuid={partner} name={social.nameOf(partner)} size={42} {presence} />
-                {/if}
-              {/snippet}
-            </SocialRow>
-          </div>
-          {@const muted = social.muted(social.selected)}
-          {@const infoTip = social.infoWanted ? t("social.info.hide") : t("social.info.show")}
-          {@const muteTip = muted ? t("social.notify.on") : t("social.mute")}
-          <button class="tool borderless" title={infoTip} aria-label={infoTip} aria-pressed={social.infoWanted} onclick={() => (social.infoWanted = !social.infoWanted)}>
-            <Icon kind="info" size={20} />
-          </button>
-          <button
-            class="tool borderless"
-            title={muteTip}
-            aria-label={muteTip}
-            onclick={() => social.selected && social.run({ do: "mute", conv: social.selected, muted: !muted })}>
-            <Icon kind={muted ? "bell_off" : "bell"} size={20} />
-          </button>
-        {:else}
-          <div class="pick">{social.online ? t("social.pick_chat") : t("social.not_connected_short")}</div>
-        {/if}
-      </div>
-      {#if social.toast}<div class="toast" role="status">{social.toast}</div>{/if}
-      <ChatView bind:this={chatView} />
-      <form class="write" onsubmit={send}>
-        <div class="field stepped">
-          <input
-            bind:this={input}
-            value={draft}
-            oninput={(e) => setDraft(e.currentTarget.value)}
-            maxlength={MESSAGE_MAX}
-            disabled={!social.selected}
-            autocomplete="off"
-            aria-label={t("social.write_message")}
-            placeholder={t("social.write_message.placeholder")} />
-          {#if draft.length > MESSAGE_MAX - 100}<span class="count">{draft.length} / {MESSAGE_MAX}</span>{/if}
+    {#if deletion}
+      <div class="notice card">
+        <Icon kind="alert" size={20} color="var(--warn)" />
+        <div class="grow">
+          <div role="status">{t("social.account.deletion.notice", dateTime(deletion.due))}</div>
+          {#if keepError}<div class="error" role="alert">{keepError}</div>{/if}
         </div>
-        <button type="submit" class="primary send" title={t("social.send")} aria-label={t("social.send")} disabled={!social.selected}>
-          <Icon kind="send" size={22} color="var(--bg)" />
-        </button>
-      </form>
+        <button class="primary" disabled={keeping} onclick={keepAccount}>{t("social.account.keep")}</button>
+      </div>
+    {/if}
+    <div class="social" bind:clientWidth={width}>
+      <div class="side card">
+        <div class="lists">
+          {@render caption(t("social.friends"), "user_plus", t("social.add_friend"), () => (form = { kind: "friend" }))}
+          <div role="list">
+            {#each s.requests as r (r.uuid)}
+              <SocialRow
+                title={r.name}
+                subtitle={r.incoming ? t("social.request.incoming") : t("social.request.outgoing")}
+                tip={r.incoming ? t("social.request.incoming") : t("social.request.outgoing")}
+                subtitleColor={r.incoming ? "var(--accent-hover)" : "var(--muted)"}
+                actions={[
+                  ...(r.incoming
+                    ? [{ icon: "check" as const, tip: t("social.request.accept"), color: "var(--ok)", run: () => social.run({ do: "acceptFriend", uuid: r.uuid }) }]
+                    : []),
+                  {
+                    icon: "x",
+                    tip: r.incoming ? t("social.request.decline") : t("social.request.withdraw"),
+                    color: "var(--fail)",
+                    run: () => social.run({ do: "declineFriend", uuid: r.uuid }),
+                  },
+                ]}>
+                {#snippet picture()}<PlayerFace uuid={r.uuid} name={r.name} size={40} />{/snippet}
+              </SocialRow>
+            {/each}
+            {#each s.friends as f (f.uuid)}
+              {@const conv = social.dm(f.uuid)}
+              {@const online = f.presence.state !== "offline"}
+              <SocialRow
+                title={f.name}
+                rank={f.rank}
+                titleColor={online ? presenceColor(f.presence) : "var(--text)"}
+                subtitle={listText(f.presence)}
+                strong={sharedServer(f.presence) ?? ""}
+                subtitleColor={online ? "var(--muted)" : "#6b7280"}
+                selected={!social.accountOpen && social.selected === conv}
+                badge={social.unread(conv)}
+                actions={rowActions(f)}
+                onclick={() => select(conv)}
+                onmenu={(x, y) => (menu = { x, y, entries: friendMenu(f) })}>
+                {#snippet picture()}<PlayerFace uuid={f.uuid} name={f.name} size={40} presence={f.presence} />{/snippet}
+              </SocialRow>
+            {/each}
+          </div>
+          {#if s.friends.length === 0 && s.requests.length === 0}
+            <div class="empty">{social.online ? t("social.no_friends") : t("social.not_connected")}</div>
+          {/if}
+          <div class="gap"></div>
+          {@render caption(t("social.groups"), "plus", t("social.group.create"), createGroup)}
+          <div role="list">
+            {#each s.groups as g (g.id)}
+              {@const muted = social.muted(g.conv)}
+              <SocialRow
+                title={g.name}
+                subtitle={tn("social.members", g.members.length) + (muted ? ` · ${t("social.muted")}` : "")}
+                selected={!social.accountOpen && social.selected === g.conv}
+                badge={muted ? 0 : social.unread(g.conv)}
+                onclick={() => select(g.conv)}>
+                {#snippet picture()}<Symbol icon={g.icon} color={g.color} size={40} />{/snippet}
+              </SocialRow>
+            {/each}
+          </div>
+          {#if s.groups.length === 0}<div class="empty">{t("social.no_groups")}</div>{/if}
+        </div>
+        <div class="self">
+          <SocialRow
+            title={s.me.name}
+            rank={s.me.rank}
+            subtitle={connection.text}
+            subtitleColor={connection.color}
+            tip={connection.text}
+            selected={social.accountOpen}
+            onclick={() => social.showAccount(true)}
+            actions={[
+              ...(s.status === "rejected" || s.status === "offline"
+                ? [{ icon: "refresh" as const, tip: t("social.reconnect"), color: "var(--text)", run: () => social.reconnect() }]
+                : []),
+              { icon: "sliders", tip: t("social.settings"), color: "var(--text)", run: (e) => menuAt(e, settingsMenu()) },
+            ]}>
+            {#snippet picture()}
+              <PlayerFace uuid={s.me.uuid} name={s.me.name} size={40} presence={{ state: social.online ? "launcher" : "offline", detail: "", version: "", mode: "online" }} />
+            {/snippet}
+          </SocialRow>
+        </div>
+      </div>
+
+      {#if social.accountOpen}
+        <SocialAccount {toast} onform={(f) => (form = f)} onclose={closeAccount} />
+      {:else}
+        {#if infoShown}
+          <SocialInfo onselect={select} onjoin={join} onform={(f) => (form = f)} onmenu={menuAt} />
+        {/if}
+
+        <div class="chat card">
+          <div class="head">
+            {#if social.selected && (group || partner)}
+              {@const presence = social.presenceOf(partner)}
+              <div class="who" role="list">
+                <SocialRow
+                  title={group ? group.name : social.nameOf(partner)}
+                  rank={group ? "" : (social.friend(partner)?.rank ?? "")}
+                  subtitle={group ? tn("social.members", group.members.length) : presenceText(presence)}
+                  height={48}>
+                  {#snippet picture()}
+                    {#if group}
+                      <Symbol icon={group.icon} color={group.color} size={42} />
+                    {:else}
+                      <PlayerFace uuid={partner} name={social.nameOf(partner)} size={42} {presence} />
+                    {/if}
+                  {/snippet}
+                </SocialRow>
+              </div>
+              {@const muted = social.muted(social.selected)}
+              {@const infoTip = social.infoWanted ? t("social.info.hide") : t("social.info.show")}
+              {@const muteTip = muted ? t("social.notify.on") : t("social.mute")}
+              <button class="tool borderless" title={infoTip} aria-label={infoTip} aria-pressed={social.infoWanted} onclick={() => (social.infoWanted = !social.infoWanted)}>
+                <Icon kind="info" size={20} />
+              </button>
+              <button
+                class="tool borderless"
+                title={muteTip}
+                aria-label={muteTip}
+                onclick={() => social.selected && social.run({ do: "mute", conv: social.selected, muted: !muted })}>
+                <Icon kind={muted ? "bell_off" : "bell"} size={20} />
+              </button>
+            {:else}
+              <div class="pick">{social.online ? t("social.pick_chat") : t("social.not_connected_short")}</div>
+            {/if}
+          </div>
+          {@render toast()}
+          <ChatView bind:this={chatView} />
+          {#if social.mutedUntil}
+            <div class="write">
+              <div class="field stepped silenced">
+                <Icon kind="bell_off" size={18} />
+                <span class="grow" role="status">{social.muteText}</span>
+                <button class="borderless" onclick={() => social.showAccount(true)}>{t("social.account.details")}</button>
+              </div>
+            </div>
+          {:else}
+            <form class="write" onsubmit={send}>
+              <div class="field stepped">
+                <input
+                  bind:this={input}
+                  value={draft}
+                  oninput={(e) => setDraft(e.currentTarget.value)}
+                  maxlength={messageMax}
+                  disabled={!social.selected}
+                  autocomplete="off"
+                  aria-label={t("social.write_message")}
+                  placeholder={t("social.write_message.placeholder")} />
+                {#if draft.length > messageMax - 100}<span class="count">{draft.length} / {messageMax}</span>{/if}
+              </div>
+              <button type="submit" class="primary send" title={t("social.send")} aria-label={t("social.send")} disabled={!social.selected}>
+                <Icon kind="send" size={22} color="var(--bg)" />
+              </button>
+            </form>
+          {/if}
+        </div>
+      {/if}
     </div>
   </div>
 {/if}
@@ -375,8 +442,32 @@
     font-size: 13.5px;
     line-height: 1.45;
   }
-  .social {
+  .page {
     height: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .notice {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+  .notice button {
+    flex: none;
+  }
+  .grow {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .social {
+    flex: 1;
+    min-height: 0;
     display: flex;
     gap: 14px;
   }
@@ -476,6 +567,14 @@
     background: var(--surface-2);
     border: 1px solid var(--border);
     border-radius: 7px;
+  }
+  .field.silenced {
+    height: auto;
+    min-height: 48px;
+    padding: 6px 6px 6px 12px;
+    font-size: 13.5px;
+    line-height: 1.4;
+    color: var(--muted);
   }
   .field:focus-within {
     border-color: color-mix(in srgb, var(--accent) 63%, transparent);

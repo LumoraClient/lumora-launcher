@@ -7,9 +7,12 @@ use regex::Regex;
 
 /// Protocol version; a server rejects clients with another major version.
 pub const PROTOCOL: u32 = 1;
-pub const MESSAGE_MAX: usize = 500;
-pub const GROUP_NAME_MAX: usize = 32;
-pub const GROUP_DESCRIPTION_MAX: usize = 300;
+/// What this client understands beyond the first version of the protocol (`hello.caps`).
+pub const CAPS: &[&str] = &["account"];
+/// The highest limits a server may set; texts it sends are cut there, whatever its limits are.
+pub const MESSAGE_CAP: usize = 4000;
+pub const GROUP_NAME_CAP: usize = 64;
+pub const GROUP_DESCRIPTION_CAP: usize = 2000;
 pub const ROLE_NAME_MAX: usize = 20;
 pub const PRESENCE_DETAIL_MAX: usize = 64;
 pub const HISTORY_PAGE: u32 = 50;

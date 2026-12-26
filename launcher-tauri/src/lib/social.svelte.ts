@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UiError } from "./api";
 import type { IconKind } from "./icons";
-import { language, t, te } from "./i18n";
+import { dateTime, language, t, te } from "./i18n";
 
 /** Lumora's own ranks (dev.lumora.social.model.Rank), given by the Lumora server only; "" is a normal user. */
 export type Rank = "" | "lac_plus" | "gremium" | "team" | "founder";
@@ -96,11 +96,42 @@ export interface Conversation {
 export type RequestPolicy = "everyone" | "friends_of_friends" | "nobody";
 export type PresenceMode = "online" | "busy" | "away" | "invisible";
 
+/** A deletion of the own account that was asked for; until `due` the player can keep it. */
+export interface Deletion {
+  requested: number;
+  due: number;
+}
+
+/** How long texts may be on this server. */
+export interface Limits {
+  message: number;
+  groupName: number;
+  groupDescription: number;
+}
+
+/** A punishment in force; `expires` 0 = for good. */
+export interface Sanction {
+  kind: "warning" | "mute" | "ban";
+  reason: string;
+  issued: number;
+  expires: number;
+}
+
+/** The own account as the REST API tells it, loaded only for "Mein Social-Konto". */
+export interface AccountDetails extends Profile {
+  firstSeen: number;
+  deletion: Deletion | null;
+  sanctions: Sanction[];
+}
+
 export interface SocialState {
   status: "connecting" | "online" | "offline" | "rejected";
   statusText: UiError | null;
   server: string;
   me: Profile;
+  /** `mutedUntil`: 0 = not muted, -1 = for good. */
+  account: { deletion: Deletion | null; mutedUntil: number };
+  limits: Limits;
   friends: Friend[];
   requests: FriendRequest[];
   groups: Group[];
@@ -144,10 +175,7 @@ type SocialEvent =
   | { kind: "notice"; notice: UiError }
   | { kind: "error"; error: UiError };
 
-/** Limits, icons and colours of dev.lumora.social.Rules (the server enforces them). */
-export const MESSAGE_MAX = 500;
-export const GROUP_NAME_MAX = 32;
-export const GROUP_DESCRIPTION_MAX = 300;
+/** Limits, icons and colours of dev.lumora.social.Rules (the server enforces them); see also {@link Limits}. */
 export const ROLE_NAME_MAX = 20;
 export const ROLES_MAX = 12;
 export const ICONS = ["circle", "crown", "shield", "sword", "star", "bow", "pickaxe", "heart", "flame", "bolt", "gem", "flag"];
@@ -170,6 +198,8 @@ const NO_CHAT: Chat = { messages: [], pending: [], complete: false, loaded: fals
 const TOAST_MS = 6000;
 /** So many notices wait for the player at most. */
 const NOTICES_MAX = 20;
+/** The longest time setTimeout can wait. */
+const TIMER_MAX = 2 ** 31 - 1;
 
 class Social {
   /** null: no account signed in. */
@@ -183,6 +213,15 @@ class Social {
   unreadBadge = $state(true);
   /** The text being typed, per conversation. */
   drafts = $state<Record<string, string>>({});
+  /** "Mein Social-Konto" is open instead of the chat. */
+  accountOpen = $state(false);
+  /** null: not loaded yet. */
+  details = $state.raw<AccountDetails | null>(null);
+  /** The export of the own data: running, saved as `file`, or why not. */
+  exported = $state.raw<{ busy: boolean; file?: string; error?: string } | null>(null);
+  /** End of the own mute, 0 = not muted (any more), -1 = for good. */
+  mutedUntil = $state(0);
+  #muteTimer: ReturnType<typeof setTimeout> | undefined;
   #shown = false;
   #loading = false;
   #again = false;
@@ -209,12 +248,19 @@ class Social {
   }
 
   #focus() {
-    invoke("social_focus", { conv: this.#shown && document.hasFocus() ? this.selected : null });
+    invoke("social_focus", { conv: this.#shown && !this.accountOpen && document.hasFocus() ? this.selected : null });
+  }
+
+  showAccount(open: boolean) {
+    if (open === this.accountOpen) return;
+    this.accountOpen = open;
+    this.#focus();
   }
 
   /** Page or window came or went: a notice waits until it can be seen. */
   #attention() {
     this.#focus();
+    this.#watchMute(); // timers stand still while the computer sleeps
     if (!this.toast || this.toast === this.#notices[0]) this.#nextNotice();
   }
 
@@ -230,6 +276,11 @@ class Social {
         this.#again = false;
         const me = this.me;
         this.state = await invoke<SocialState | null>("social_state");
+        this.#watchMute();
+        if (this.me !== me) {
+          this.details = null;
+          if (!this.exported?.busy) this.exported = null;
+        }
         if (me && this.me !== me) {
           this.#notices = []; // they were for the other account
           this.#nextNotice();
@@ -277,11 +328,58 @@ class Social {
   }
 
   send(text: string) {
-    if (this.selected) invoke("social_send", { conv: this.selected, text });
+    if (this.selected && !this.mutedUntil) invoke("social_send", { conv: this.selected, text });
   }
 
   retry(nonce: string) {
-    invoke("social_retry", { nonce });
+    if (this.mutedUntil) this.say(this.muteText);
+    else invoke("social_retry", { nonce });
+  }
+
+  // ---- own account
+
+  /** The mute ends by itself at its time. */
+  #watchMute() {
+    clearTimeout(this.#muteTimer);
+    const until = this.state?.account.mutedUntil ?? 0;
+    const left = until - Date.now();
+    this.mutedUntil = until < 0 || left > 0 ? until : 0;
+    if (left > 0) this.#muteTimer = setTimeout(() => this.#watchMute(), Math.min(left, TIMER_MAX));
+  }
+
+  /** Why the player cannot write and until when; the reason once the details are loaded. */
+  get muteText(): string {
+    const until = this.mutedUntil;
+    const text = until < 0 ? t("social.server.account.muted") : t("social.server.account.muted_until", dateTime(until));
+    const reason = this.details?.sanctions.find((s) => s.kind === "mute" && (s.expires || -1) === until)?.reason;
+    return reason ? `${text} ${t("social.account.reason", reason)}` : text;
+  }
+
+  async loadDetails() {
+    const me = this.me;
+    const details = await invoke<AccountDetails>("social_account");
+    if (this.me === me && details.uuid === me) this.details = details;
+  }
+
+  /** Asks where to save; the result stays visible when the player comes back later. */
+  async exportData() {
+    if (this.exported?.busy) return;
+    this.exported = { busy: true };
+    try {
+      const file = await invoke<string | null>("social_account_export");
+      this.exported = file ? { busy: false, file } : null;
+    } catch (e) {
+      this.exported = { busy: false, error: te(e) };
+    }
+  }
+
+  /** `name`: typed by the player, checked again before anything is sent. */
+  deleteAccount(name: string): Promise<void> {
+    return invoke("social_account_delete", { name });
+  }
+
+  keepAccount(): Promise<void> {
+    return invoke("social_account_keep");
   }
 
   reconnect() {

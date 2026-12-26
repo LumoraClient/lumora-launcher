@@ -109,6 +109,8 @@ final class Hub implements WsServer.Handler {
     private long written;
     /** The next write takes the changes of the state and not only the messages. */
     private boolean writeAll;
+    /** The next write compares the whole state, noted changes or not. */
+    private boolean compareAll;
     private boolean saveFailed;
 
     /** Answers held back until what they confirm is stored; {@code refused} if the store did not take the message. */
@@ -136,6 +138,7 @@ final class Hub implements WsServer.Handler {
         accounts.refresh();
         timer.scheduleWithFixedDelay(accounts::refresh, rankRefreshSeconds, rankRefreshSeconds, TimeUnit.SECONDS);
         every(1, this::saveChanges);
+        every(10, () -> writeAll |= store.checkNext(state));
         every(600, limits::prune);
         every(30, parties::pruneInvites);
     }
@@ -224,7 +227,7 @@ final class Hub implements WsServer.Handler {
                     return;
                 }
                 all = writeAll;
-                write = all ? store.prepare(state) : store.prepareMessages(state.nextMessageId);
+                write = compareAll ? store.prepareAll(state) : all ? store.prepare(state) : store.prepareMessages(state.nextMessageId);
                 done = waiting;
                 waiting = new ArrayList<>();
                 if (all) {
@@ -274,7 +277,8 @@ final class Hub implements WsServer.Handler {
             Thread.currentThread().interrupt();
         }
         synchronized (this) {
-            writeAll |= state.changes != written;
+            writeAll = true;
+            compareAll = true;
         }
         persist();
         store.close();

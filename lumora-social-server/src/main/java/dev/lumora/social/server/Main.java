@@ -160,10 +160,10 @@ public final class Main {
         CountDownLatch stop = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             Log.info("Stopping");
-            r.close();
             if (releases != null) {
-                releases.close();
+                releases.close(); // first: its requests need the hub
             }
+            r.close();
             stop.countDown();
         }));
         stop.await();

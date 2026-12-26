@@ -5,9 +5,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
-import dev.lumora.social.Rules;
-import dev.lumora.social.model.Profile;
+import dev.lumora.social.server.RestApi.Caller;
+import dev.lumora.social.server.RestApi.Refused;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,76 +19,37 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
-import java.security.SecureRandom;
 import java.sql.SQLException;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
+
+import static dev.lumora.social.server.RestApi.body;
+import static dev.lumora.social.server.RestApi.found;
+import static dev.lumora.social.server.RestApi.json;
+import static dev.lumora.social.server.RestApi.text;
 
 /**
  * The release API ({@code /api/v1}, docs/BUILD_UPDATES.md): which builds exist, their signed manifests and files, the
- * versions of the launcher itself and the addon store (docs/ADDON_STORE.md). It listens only on the local address, nginx in front adds TLS. Every request for a snapshot checks the role in the
- * database, so a role that was taken away counts at once and nothing the launcher claims matters.
- *
- * <p>Tokens are 256 random bits and exist here only as SHA-256; neither they nor request headers are ever logged.
+ * versions of the launcher itself and the addon store (docs/ADDON_STORE.md). {@link RestApi} has the connection and the
+ * sign-in. Every request for a snapshot checks the role in the database, so a role that was taken away counts at once and
+ * nothing the launcher claims matters.
  */
 final class ReleaseService implements AutoCloseable {
-    private static final long SESSION_MS = 3_600_000;
-    private static final long CHALLENGE_MS = 120_000;
-    private static final int MAX_JSON = 4 << 20;
     private static final long MAX_FILE = 512L << 20;
-    private static final int CHALLENGES_PER_MINUTE = 20;
-    private static final int MAX_CHALLENGES = 20_000;
     /** How long a file waits for its build. */
     static final long UNUSED_MS = 24 * 3_600_000L;
     private static final String SUMS = "SHA256SUMS.txt";
     private static final Pattern VERSION = Pattern.compile("[0-9][A-Za-z0-9.-]{0,39}");
-    private static final SecureRandom RANDOM = new SecureRandom();
 
-    /** Signed-in account or pipeline token of a request. */
-    private record Caller(String uuid, String name, Set<String> permissions) {
-        boolean may(String permission) {
-            return permissions.contains(permission);
-        }
-    }
-
-    private record Challenge(String name, long expires) {
-    }
-
-    private record Session(String uuid, String name, long expires) {
-    }
-
-    private record Window(long minute, int count) {
-    }
-
-    /** Ends the request with this status. */
-    private static final class Refused extends Exception {
-        final int status;
-
-        Refused(int status, String code) {
-            super(code, null, false, false);
-            this.status = status;
-        }
-    }
-
-    private final HttpServer http;
-    private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+    private final RestApi http;
     private final ReleaseStore store;
     private final Path files;
     private final Map<String, PublicKey> keys;
-    private final Hub.Verifier verifier;
-    private final boolean dev;
-    private final Map<String, Challenge> challenges = new ConcurrentHashMap<>();
-    private final Map<String, Session> sessions = new ConcurrentHashMap<>();
-    private final Map<String, Window> attempts = new ConcurrentHashMap<>();
     /** Held while files appear or disappear together with their row in the database. */
     private final Object disk = new Object();
 
@@ -98,56 +58,35 @@ final class ReleaseService implements AutoCloseable {
      * @param dev  no Mojang check (tests, only on a loopback address)
      */
     ReleaseService(InetSocketAddress bind, ReleaseStore store, Path files, Map<String, PublicKey> keys, Hub.Verifier verifier, boolean dev) throws IOException {
-        if (!bind.getAddress().isLoopbackAddress()) {
-            throw new IllegalArgumentException("The release service only listens on a local address, behind a proxy with TLS");
-        }
+        http = new RestApi(bind, store, verifier, dev);
         this.store = store;
         this.files = Files.createDirectories(files);
         this.keys = Map.copyOf(keys);
-        this.verifier = verifier;
-        this.dev = dev;
-        http = HttpServer.create(bind, 0);
-        http.setExecutor(pool);
-        http.createContext("/", this::handle);
+        for (String first : new String[]{"channels", "builds", "files", "launcher", "addons", "admin"}) {
+            http.add(first, this::route);
+        }
         http.start();
         cleanUp();
     }
 
+    /** Opens the routes for accounts and moderation; without this they do not exist. */
+    void social(SocialApi api) {
+        AccountApi routes = new AccountApi(http, api);
+        http.add("me", routes);
+        http.add("admin/social", routes);
+    }
+
     int port() {
-        return http.getAddress().getPort();
+        return http.port();
     }
 
     @Override
     public void close() {
-        http.stop(1);
-        pool.close();
+        http.close();
         store.close();
     }
 
-    private void handle(HttpExchange x) throws IOException {
-        try (x) {
-            try {
-                route(x);
-            } catch (Refused e) {
-                JsonObject o = new JsonObject();
-                o.addProperty("error", e.getMessage());
-                json(x, e.status, o);
-            } catch (SQLException e) {
-                Log.warn("Releases: database: " + e.getMessage());
-                x.sendResponseHeaders(503, -1);
-            } catch (RuntimeException e) {
-                Log.warn("Releases: " + x.getRequestMethod() + " failed: " + e);
-                x.sendResponseHeaders(500, -1);
-            }
-        }
-    }
-
-    private void route(HttpExchange x) throws IOException, SQLException, Refused {
-        String path = x.getRequestURI().getRawPath();
-        if (!path.startsWith("/api/v1/")) {
-            throw new Refused(404, "not_found");
-        }
-        String[] p = path.substring("/api/v1/".length()).split("/", -1);
+    private void route(HttpExchange x, String[] p) throws IOException, SQLException, Refused {
         String route = x.getRequestMethod() + " " + p[0] + "/" + p.length;
         switch (route) {
             case "GET channels/1" -> channels(x);
@@ -184,7 +123,7 @@ final class ReleaseService implements AutoCloseable {
             case "GET files/2" -> file(x, p[1]);
             case "GET launcher/1" -> {
                 JsonObject o = new JsonObject();
-                o.add("releases", store.launchers(caller(x).may(ReleaseStore.MANAGE)));
+                o.add("releases", store.launchers(http.caller(x).may(ReleaseStore.MANAGE)));
                 json(x, 200, o);
             }
             case "GET launcher/3" -> launcherFile(x, p[1], p[2]);
@@ -202,13 +141,6 @@ final class ReleaseService implements AutoCloseable {
                 // a resumed download was counted when it began
                 send(x, found(store.addonFile(p[1], p[2], x.getRequestHeaders().getFirst("Range") == null)), false);
             }
-            case "POST session/2" -> {
-                if (!p[1].equals("challenge")) {
-                    throw new Refused(404, "not_found");
-                }
-                challenge(x);
-            }
-            case "POST session/1" -> session(x);
             default -> {
                 if (!p[0].equals("admin")) {
                     throw new Refused(404, "not_found");
@@ -218,94 +150,12 @@ final class ReleaseService implements AutoCloseable {
         }
     }
 
-    // ---------------------------------------------------------------- sign-in
-
-    /** The random server id the account joins at Mojang, as on an online-mode server (see {@link Hub}). */
-    private void challenge(HttpExchange x) throws IOException, Refused {
-        long now = System.currentTimeMillis();
-        String name = text(body(x), "name");
-        if (!Rules.validName(name)) {
-            throw new Refused(400, "invalid_name");
-        }
-        String real = x.getRequestHeaders().getFirst("X-Real-IP");
-        String ip = real != null ? real : x.getRemoteAddress().getAddress().getHostAddress();
-        challenges.values().removeIf(c -> c.expires < now);
-        attempts.values().removeIf(w -> w.minute != now / 60_000);
-        Window w = attempts.merge(ip, new Window(now / 60_000, 1), (a, b) -> a.minute == b.minute ? new Window(a.minute, a.count + 1) : b);
-        if (w.count > CHALLENGES_PER_MINUTE || challenges.size() >= MAX_CHALLENGES) {
-            throw new Refused(429, "too_many_requests");
-        }
-        String id = Rules.newLoginId(RANDOM);
-        challenges.put(id, new Challenge(name, now + CHALLENGE_MS));
-        JsonObject o = new JsonObject();
-        o.addProperty("serverId", id);
-        json(x, 200, o);
-    }
-
-    private void session(HttpExchange x) throws IOException, SQLException, Refused {
-        long now = System.currentTimeMillis();
-        JsonObject b = body(x);
-        String serverId = text(b, "serverId");
-        Challenge c = challenges.remove(serverId); // valid once
-        if (c == null || c.expires < now) {
-            throw new Refused(401, "unknown_challenge");
-        }
-        Profile p;
-        if (dev) {
-            String uuid = Rules.uuid(text(b, "uuid"));
-            p = uuid == null ? null : new Profile(uuid, c.name);
-        } else {
-            try {
-                p = verifier.verify(c.name, serverId);
-            } catch (IOException e) {
-                Log.warn("Releases: Mojang check failed: " + e.getMessage());
-                throw new Refused(502, "mojang_unreachable");
-            }
-        }
-        if (p == null) {
-            throw new Refused(401, "not_joined");
-        }
-        String token = random(32);
-        sessions.values().removeIf(s -> s.expires < now);
-        sessions.put(sha256(token), new Session(p.uuid, p.name, now + SESSION_MS));
-        String role = store.role(p.uuid);
-        JsonObject o = new JsonObject();
-        o.addProperty("token", token);
-        o.addProperty("expiresIn", SESSION_MS / 1000);
-        o.addProperty("role", role);
-        JsonArray perms = new JsonArray();
-        store.permissions(role).stream().sorted().forEach(perms::add);
-        o.add("permissions", perms);
-        json(x, 200, o);
-    }
-
-    private Caller caller(HttpExchange x) throws SQLException, Refused {
-        String h = x.getRequestHeaders().getFirst("Authorization");
-        if (h == null) {
-            return new Caller(null, "anonymous", Set.of());
-        }
-        if (!h.startsWith("Bearer ")) {
-            throw new Refused(401, "invalid_token");
-        }
-        String hash = sha256(h.substring(7));
-        long now = System.currentTimeMillis();
-        Session s = sessions.get(hash);
-        if (s != null && s.expires > now) {
-            return new Caller(s.uuid, s.name, store.permissions(store.role(s.uuid)));
-        }
-        String[] t = store.token(hash, now);
-        if (t == null) {
-            throw new Refused(401, "invalid_token");
-        }
-        // whoever manages builds also uploads them and reads snapshots (to promote one)
-        return new Caller(null, "token " + t[0], t[1].equals(ReleaseStore.MANAGE)
-                ? Set.of(ReleaseStore.MANAGE, ReleaseStore.UPLOAD, ReleaseStore.SNAPSHOT_ACCESS) : Set.of(t[1]));
-    }
+    // ---------------------------------------------------------------- rights
 
     private Caller need(HttpExchange x, String permission) throws SQLException, Refused {
-        Caller c = caller(x);
+        Caller c = http.caller(x);
         if (!c.may(permission)) {
-            throw new Refused(c.uuid == null && c.permissions.isEmpty() ? 401 : 403, "not_allowed");
+            throw new Refused(c.uuid() == null && c.permissions().isEmpty() ? 401 : 403, "not_allowed");
         }
         return c;
     }
@@ -313,7 +163,7 @@ final class ReleaseService implements AutoCloseable {
     /** The caller, if they may read this channel. */
     private Caller read(HttpExchange x, String channel) throws SQLException, Refused {
         return switch (channel) {
-            case "production" -> caller(x);
+            case "production" -> http.caller(x);
             case "snapshot" -> need(x, ReleaseStore.SNAPSHOT_ACCESS);
             default -> throw new Refused(404, "not_found");
         };
@@ -322,7 +172,7 @@ final class ReleaseService implements AutoCloseable {
     // ---------------------------------------------------------------- reading
 
     private void channels(HttpExchange x) throws IOException, SQLException, Refused {
-        Caller c = caller(x);
+        Caller c = http.caller(x);
         JsonArray list = new JsonArray();
         for (String id : new String[]{"production", "snapshot"}) {
             if (id.equals("production") || c.may(ReleaseStore.SNAPSHOT_ACCESS)) {
@@ -347,7 +197,7 @@ final class ReleaseService implements AutoCloseable {
         }
         Set<String> in = store.channelsOf(sha256);
         if (!in.contains("production")) {
-            Caller c = caller(x);
+            Caller c = http.caller(x);
             if (!(in.contains("snapshot") && c.may(ReleaseStore.SNAPSHOT_ACCESS)) && !c.may(ReleaseStore.MANAGE)) {
                 // the same answer whether the file exists or not
                 throw new Refused(403, "not_allowed");
@@ -358,7 +208,7 @@ final class ReleaseService implements AutoCloseable {
 
     /** A file of a launcher version, under the same names as on its GitHub release. */
     private void launcherFile(HttpExchange x, String version, String name) throws IOException, SQLException, Refused {
-        boolean all = caller(x).may(ReleaseStore.MANAGE);
+        boolean all = http.caller(x).may(ReleaseStore.MANAGE);
         if (name.equals(SUMS) || name.equals(SUMS + ".sig")) {
             ReleaseStore.Signed s = found(store.launcherSums(version, all));
             byte[] b = name.equals(SUMS) ? s.manifest() : s.signature().getBytes(StandardCharsets.UTF_8);
@@ -374,7 +224,7 @@ final class ReleaseService implements AutoCloseable {
     /** The addon store. Clients ask often: without a change the answer is only a status. */
     private void addons(HttpExchange x) throws IOException, SQLException, Refused {
         JsonObject o = new JsonObject();
-        o.add("addons", store.addons(caller(x).may(ReleaseStore.MANAGE)));
+        o.add("addons", store.addons(http.caller(x).may(ReleaseStore.MANAGE)));
         JsonObject same = o.deepCopy(); // a download alone is no reason for everybody to fetch the list again
         same.getAsJsonArray("addons").forEach(a -> a.getAsJsonObject().remove("downloads"));
         String tag = '"' + sha256(same.toString()).substring(0, 32) + '"';
@@ -441,10 +291,10 @@ final class ReleaseService implements AutoCloseable {
             if (!s.equals("active") && !s.equals("withdrawn")) {
                 throw new Refused(400, "invalid_status");
             }
-            if (!store.setLauncherStatus(p[2], s, c.uuid, c.name)) {
+            if (!store.setLauncherStatus(p[2], s, c.uuid(), c.name())) {
                 throw new Refused(404, "not_found");
             }
-            Log.info("Releases: launcher " + p[2] + " is now " + s + ", by " + c.name);
+            Log.info("Releases: launcher " + p[2] + " is now " + s + ", by " + c.name());
             x.sendResponseHeaders(204, -1);
         } else if (m.equals("POST") && p.length == 2 && p[1].equals("addons")) {
             // live at once and in everybody's game: not for the token of the build pipeline
@@ -455,10 +305,10 @@ final class ReleaseService implements AutoCloseable {
             if (!s.equals("active") && !s.equals("withdrawn")) {
                 throw new Refused(400, "invalid_status");
             }
-            if (!store.setAddonStatus(p[2], p[3], s, c.uuid, c.name)) {
+            if (!store.setAddonStatus(p[2], p[3], s, c.uuid(), c.name())) {
                 throw new Refused(404, "not_found");
             }
-            Log.info("Addons: " + p[2] + "/" + p[3] + " is now " + s + ", by " + c.name);
+            Log.info("Addons: " + p[2] + "/" + p[3] + " is now " + s + ", by " + c.name());
             x.sendResponseHeaders(204, -1);
         } else if (m.equals("POST") && p.length == 5 && p[1].equals("builds")) {
             Caller c = need(x, ReleaseStore.MANAGE);
@@ -469,16 +319,16 @@ final class ReleaseService implements AutoCloseable {
                     if (!ReleaseStore.STATUS.contains(s)) {
                         throw new Refused(400, "invalid_status");
                     }
-                    yield store.setStatus(p[2], p[3], s, c.uuid, c.name);
+                    yield store.setStatus(p[2], p[3], s, c.uuid(), c.name());
                 }
-                case "recommend" -> store.recommend(p[2], p[3], c.uuid, c.name);
-                case "texts" -> store.setTexts(p[2], p[3], texts(b), c.uuid, c.name);
+                case "recommend" -> store.recommend(p[2], p[3], c.uuid(), c.name());
+                case "texts" -> store.setTexts(p[2], p[3], texts(b), c.uuid(), c.name());
                 default -> false;
             };
             if (!ok) {
                 throw new Refused(404, "not_found");
             }
-            Log.info("Releases: " + p[4] + " of " + p[2] + "/" + p[3] + " changed by " + c.name);
+            Log.info("Releases: " + p[4] + " of " + p[2] + "/" + p[3] + " changed by " + c.name());
             if (p[4].equals("status")) {
                 cleanUp();
             }
@@ -497,7 +347,7 @@ final class ReleaseService implements AutoCloseable {
             Files.createDirectories(target.getParent());
             Path tmp = Files.createTempFile(target.getParent(), "upload", ".tmp");
             try {
-                MessageDigest d = digest();
+                MessageDigest d = RestApi.digest();
                 long size = 0;
                 try (InputStream in = x.getRequestBody(); OutputStream out = Files.newOutputStream(tmp)) {
                     byte[] buf = new byte[1 << 16];
@@ -567,9 +417,9 @@ final class ReleaseService implements AutoCloseable {
             throw new Refused(400, "invalid_signature");
         }
         String status = m.channel.equals("snapshot") ? "active" : "draft";
-        switch (store.register(m, bytes, signature.strip(), status, texts(b), c.uuid, c.name)) {
+        switch (store.register(m, bytes, signature.strip(), status, texts(b), c.uuid(), c.name())) {
             case NEW -> {
-                Log.info("Releases: " + m.channel + "/" + m.buildId + " registered by " + c.name + " (" + status + ")");
+                Log.info("Releases: " + m.channel + "/" + m.buildId + " registered by " + c.name() + " (" + status + ")");
                 cleanUp();
             }
             case SAME -> { }
@@ -624,8 +474,8 @@ final class ReleaseService implements AutoCloseable {
             throw new Refused(400, "no_launcher_in_sums");
         }
         boolean prerelease = b.has("prerelease") && b.get("prerelease").getAsBoolean();
-        switch (store.registerLauncher(version, prerelease, notes, new ReleaseStore.Signed(sums, signature), listed, c.uuid, c.name)) {
-            case NEW -> Log.info("Releases: launcher " + version + " registered by " + c.name + " (draft)");
+        switch (store.registerLauncher(version, prerelease, notes, new ReleaseStore.Signed(sums, signature), listed, c.uuid(), c.name())) {
+            case NEW -> Log.info("Releases: launcher " + version + " registered by " + c.name() + " (draft)");
             case SAME -> { }
             case CONFLICT -> throw new Refused(409, "version_exists");
             case FILE_MISSING -> throw new Refused(409, "file_missing");
@@ -687,10 +537,10 @@ final class ReleaseService implements AutoCloseable {
             if (icon != null && !AddonJar.icon(path(icon))) {
                 throw new Refused(400, "invalid_icon");
             }
-            r = store.publishAddon(d, sha256, new ReleaseStore.Signed(statement, signature), notes, icon, c.uuid, c.name);
+            r = store.publishAddon(d, sha256, new ReleaseStore.Signed(statement, signature), notes, icon, c.uuid(), c.name());
         }
         switch (r) {
-            case NEW -> Log.info("Addons: " + text(d, "id") + "/" + text(d, "version") + " published by " + c.name);
+            case NEW -> Log.info("Addons: " + text(d, "id") + "/" + text(d, "version") + " published by " + c.name());
             case SAME -> { }
             case CONFLICT -> throw new Refused(409, "version_exists");
             case FILE_MISSING -> throw new Refused(409, "file_missing");
@@ -747,56 +597,11 @@ final class ReleaseService implements AutoCloseable {
 
     // ---------------------------------------------------------------- helpers
 
-    private static <T> T found(T t) throws Refused {
-        if (t == null) {
-            throw new Refused(404, "not_found");
-        }
-        return t;
-    }
-
-    private static JsonObject body(HttpExchange x) throws IOException, Refused {
-        byte[] b = x.getRequestBody().readNBytes(MAX_JSON + 1);
-        if (b.length > MAX_JSON) {
-            throw new Refused(413, "too_large");
-        }
-        try {
-            return b.length == 0 ? new JsonObject() : JsonParser.parseString(new String(b, StandardCharsets.UTF_8)).getAsJsonObject();
-        } catch (RuntimeException e) {
-            throw new Refused(400, "invalid_json");
-        }
-    }
-
-    private static String text(JsonObject o, String key) throws Refused {
-        JsonElement e = o.get(key);
-        if (e == null || !e.isJsonPrimitive()) {
-            throw new Refused(400, "missing_" + key);
-        }
-        return e.getAsString();
-    }
-
-    private static void json(HttpExchange x, int status, JsonObject o) throws IOException {
-        byte[] b = o.toString().getBytes(StandardCharsets.UTF_8);
-        x.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-        x.getResponseHeaders().set("Cache-Control", "no-store");
-        x.sendResponseHeaders(status, b.length);
-        x.getResponseBody().write(b);
-    }
-
     static String random(int bytes) {
-        byte[] b = new byte[bytes];
-        RANDOM.nextBytes(b);
-        return HexFormat.of().formatHex(b);
+        return RestApi.random(bytes);
     }
 
     static String sha256(String text) {
-        return HexFormat.of().formatHex(digest().digest(text.getBytes(StandardCharsets.UTF_8)));
-    }
-
-    private static MessageDigest digest() {
-        try {
-            return MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
+        return RestApi.sha256(text);
     }
 }

@@ -10,6 +10,10 @@ pub enum Error {
     Http(u16),
     /// The server refused: the account may not use this channel.
     NotAllowed,
+    /// There is no session of this account (any more).
+    NotSignedIn,
+    /// The server refused a request about the own account and says why. `retry_after`: seconds.
+    Refused { code: String, args: Vec<String>, retry_after: Option<u64> },
     /// The server does not know this build or file.
     NotFound,
     /// The manifest is not signed by a key this launcher trusts for the channel.
@@ -44,6 +48,8 @@ impl fmt::Display for Error {
             Error::Network(e) => write!(f, "network: {e}"),
             Error::Http(s) => write!(f, "release server: HTTP {s}"),
             Error::NotAllowed => write!(f, "not allowed for this account"),
+            Error::NotSignedIn => write!(f, "not signed in at the release server"),
+            Error::Refused { code, .. } => write!(f, "refused: {code}"),
             Error::NotFound => write!(f, "not found on the release server"),
             Error::Signature => write!(f, "manifest signature is not valid"),
             Error::Manifest(e) => write!(f, "manifest: {e}"),
@@ -58,6 +64,13 @@ impl fmt::Display for Error {
             Error::Cancelled => write!(f, "cancelled"),
             Error::Io(e) => write!(f, "{e}"),
         }
+    }
+}
+
+impl Error {
+    /// An answer that is not what it should be. What it contains stays out of the text: it may be a token.
+    pub(crate) fn unreadable(e: serde_json::Error) -> Self {
+        Error::Network(format!("unreadable answer ({:?}, line {}, column {})", e.classify(), e.line(), e.column()))
     }
 }
 

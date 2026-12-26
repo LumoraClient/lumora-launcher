@@ -1,0 +1,49 @@
+package dev.lumora.social.server;
+
+import com.google.gson.JsonObject;
+
+import java.io.IOException;
+
+/**
+ * What the REST API ({@code /api/v1/me}, {@code /api/v1/admin/social}) may ask of the social server. The same rules as
+ * over the WebSocket apply: the implementation checks everything about the accounts, the caller only who is asking and
+ * the permission of the role. Safe on any thread; never called while holding the lock of the {@link Hub}.
+ * {@link Hub.Refusal} carries the code of a refusal, {@link IOException} means the store cannot be reached.
+ */
+interface SocialApi {
+    /**
+     * {@code {uuid, name, rank, firstSeen, deletion: {requested, due} | null, sanctions: [{kind, reason, issued, expires}]}},
+     * only what is in force; null if the account has never signed in.
+     */
+    JsonObject me(String uuid);
+
+    /** Everything stored about the account, in a readable form; nothing private about others. */
+    JsonObject export(String uuid) throws IOException;
+
+    /** Asks for the deletion after the time to think it over; gives the time it is due. A second call changes nothing. */
+    long requestDeletion(String uuid) throws IOException;
+
+    /** Keeps the account after all; false if no deletion was asked for. */
+    boolean cancelDeletion(String uuid) throws IOException;
+
+    /** {@code {sanctions: [{id, kind, reason, by, issued, expires, lifted, liftedBy}]}}, newest first, with the past ones. */
+    JsonObject sanctions(String uuid) throws IOException;
+
+    /**
+     * A warning, mute or ban, effective at once and on all connections.
+     *
+     * @param by      the moderator; never the account itself, nor somebody of the same or a higher rank
+     * @param expires end in epoch milliseconds, 0 for good
+     * @return the new entry as in {@link #sanctions}
+     */
+    JsonObject sanction(String by, String uuid, String kind, String reason, long expires) throws IOException;
+
+    /** Ends a sanction early; false if there is none with this id in force. */
+    boolean lift(String by, long id) throws IOException;
+
+    /** {@code {settings: [{key, value, default, min, max}]}}, sorted by key. */
+    JsonObject settings();
+
+    /** Changes a limit for everybody at once; refused if the key is unknown or the value out of its range. */
+    void changeSetting(String by, String key, long value) throws IOException;
+}

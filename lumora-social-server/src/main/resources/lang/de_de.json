@@ -85,5 +85,6 @@
   "sanction.self": "Das geht nicht beim eigenen Konto.",
   "server.internal": "Interner Serverfehler",
   "settings.invalid": "Ungültige Einstellung",
-  "status.invalid": "Ungültiger Status"
+  "status.invalid": "Ungültiger Status",
+  "status.too_many": "Zu viele Statuszeilen auf einmal (höchstens {0})."
 }

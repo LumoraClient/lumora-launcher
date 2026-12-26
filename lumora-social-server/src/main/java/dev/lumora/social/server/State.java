@@ -117,13 +117,29 @@ final class State {
     /** uuid -> privacy and status settings (absent = defaults) */
     final Map<String, Settings> settings = new HashMap<>();
     long nextMessageId = 1;
-    /** uuid -> nonces of the messages sent last -> message id: a message sent again is recognised. */
+    /**
+     * uuid -> conversation and nonce of the messages sent last -> message id: a message sent again is recognised. The same
+     * nonce in another conversation is another message.
+     */
     final Map<String, LinkedHashMap<String, Long>> nonces = new HashMap<>();
 
+    /** The message the player sent to this conversation with this nonce, or null. */
+    Long byNonce(String uuid, String conv, String nonce) {
+        LinkedHashMap<String, Long> m = nonces.get(uuid);
+        return m == null ? null : m.get(conv + " " + nonce);
+    }
+
+    void forgetNonce(String uuid, String conv, String nonce) {
+        LinkedHashMap<String, Long> m = nonces.get(uuid);
+        if (m != null) {
+            m.remove(conv + " " + nonce);
+        }
+    }
+
     /** Remembers the newest nonces of a player. */
-    void nonce(String uuid, String nonce, long id) {
+    void nonce(String uuid, String conv, String nonce, long id) {
         LinkedHashMap<String, Long> m = nonces.computeIfAbsent(uuid, k -> new LinkedHashMap<>());
-        m.put(nonce, id);
+        m.put(conv + " " + nonce, id);
         if (m.size() > 200) {
             Iterator<String> it = m.keySet().iterator();
             it.next();
@@ -131,7 +147,7 @@ final class State {
         }
     }
 
-    /** conv -> newest messages (loaded from the message files, at most Rules.HISTORY_KEPT) */
+    /** conv -> newest messages, at most Rules.HISTORY_KEPT; only stored ones, see {@link ConversationService} */
     final Map<String, ArrayDeque<dev.lumora.social.model.ChatMessage>> messages = new HashMap<>();
 
     JsonObject json() {

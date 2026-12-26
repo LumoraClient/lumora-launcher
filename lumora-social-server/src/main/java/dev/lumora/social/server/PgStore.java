@@ -44,6 +44,9 @@ import java.util.concurrent.TimeUnit;
  * every ten minutes, a small part at a time ({@link #checkNext}), and all of them when the server stops. What is found
  * that way is written, and the log says that a note was missing.
  *
+ * <p>Only one server may work on a database, see {@link #claim}. Commands of the administrator only change roles, bans and
+ * tokens and run next to it.
+ *
  * <p>Connection settings come from the environment (never from the code): {@code LUMORA_DB_URL}
  * ({@code jdbc:postgresql://host/db}), {@code LUMORA_DB_USER}, {@code LUMORA_DB_PASSWORD}.
  */
@@ -60,9 +63,19 @@ final class PgStore implements Persistence {
     /** Audit entries kept in memory while the database cannot be reached; the oldest go first. */
     private static final int AUDITS_MAX = 10_000;
 
+    /** The key of the lock a running server holds ("lumora" in ASCII); locks are separate for each database. */
+    private static final long SERVER_LOCK = 0x6c756d6f7261L;
+    /** How long a new server waits for the old one to save and end (shortened by tests). */
+    static long lockWaitMs = 30_000;
+
     private final String url;
     private final Properties props;
     private Connection db;
+    /** Holds the lock of the server as long as it is open; null while this is no running server. */
+    private Connection guard;
+    /** The number of this start in the database; 0 if this is no running server. */
+    private long start;
+    private long guardChecked;
 
     /** @param key "a|b" for composite keys */
     record Row(String table, String key) {
@@ -241,10 +254,93 @@ final class PgStore implements Persistence {
         }
     }
 
+    // ---------------------------------------------------------------- one server at a time
+
+    /**
+     * Makes this the only server on the database: two would give the same message ids and confirm messages the other's
+     * stand in the way of. A lock on a connection of its own shows that a server is running. Connections can break, so every
+     * write also checks in its transaction that no other server has started since ({@link #checkOwner}).
+     */
+    synchronized void claim() throws IOException {
+        if (start != 0) {
+            return;
+        }
+        try {
+            long end = System.currentTimeMillis() + lockWaitMs;
+            boolean told = false;
+            while (!lock()) {
+                if (System.currentTimeMillis() >= end) {
+                    throw new IOException("Another Lumora server is running on this database. Stop it first.");
+                }
+                if (!told) {
+                    Log.info("Another server is still using the database, waiting for its end");
+                    told = true;
+                }
+                Thread.sleep(200);
+            }
+            start = transaction(c -> query(c, "INSERT INTO counters (name, value) VALUES ('server_start', 1) ON CONFLICT (name) "
+                    + "DO UPDATE SET value = counters.value + 1 RETURNING value", rs -> rs.getLong(1))).get(0);
+        } catch (SQLException e) {
+            closeGuard();
+            throw new IOException("Database: " + e.getMessage(), e);
+        } catch (InterruptedException e) {
+            closeGuard();
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted", e);
+        } catch (IOException e) {
+            closeGuard();
+            throw e;
+        }
+    }
+
+    /** Takes the lock on a connection that stays open; false if another server has it. */
+    private boolean lock() throws SQLException {
+        if (guard == null) {
+            guard = DriverManager.getConnection(url, props);
+        }
+        return query(guard, "SELECT pg_try_advisory_lock(?)", rs -> rs.getBoolean(1), SERVER_LOCK).get(0);
+    }
+
+    /**
+     * Refuses to write if another server has started on the database, or if the lock is lost and cannot be taken again. The
+     * number of the start is locked until the commit, so a new server cannot start in the middle of a write either.
+     */
+    private void checkOwner(Connection c) throws SQLException {
+        if (start == 0) {
+            return; // a command or an import
+        }
+        if (System.currentTimeMillis() - guardChecked > 5_000) {
+            if (guard == null || !guard.isValid(3)) {
+                closeGuard();
+                if (!lock()) {
+                    closeGuard(); // the next write tries again
+                    throw new SQLException("Another Lumora server runs on this database, nothing is written any more");
+                }
+                Log.info("The database connection that marks the running server was lost and is back");
+            }
+            guardChecked = System.currentTimeMillis();
+        }
+        if (query(c, "SELECT value FROM counters WHERE name = 'server_start' AND value = ? FOR SHARE", rs -> 1, start).isEmpty()) {
+            throw new SQLException("Another Lumora server has started on this database, nothing is written any more");
+        }
+    }
+
+    private void closeGuard() {
+        if (guard != null) {
+            try {
+                guard.close();
+            } catch (SQLException ignored) {
+                // already broken
+            }
+            guard = null;
+        }
+    }
+
     // ---------------------------------------------------------------- load
 
     @Override
     public synchronized State load() throws IOException {
+        claim();
         try {
             Connection c = connection();
             State s = new State();
@@ -330,10 +426,10 @@ final class PgStore implements Persistence {
                         s.nextMessageId = Math.max(1, rs.getLong(1));
                     }
                 }
-                try (ResultSet rs = st.executeQuery("SELECT sender, nonce, id FROM messages WHERE nonce IS NOT NULL AND sent_at > "
+                try (ResultSet rs = st.executeQuery("SELECT sender, conv, nonce, id FROM messages WHERE nonce IS NOT NULL AND sent_at > "
                         + (System.currentTimeMillis() - NONCES_MS) + " ORDER BY id")) {
                     while (rs.next()) {
-                        s.nonce(rs.getString(1).strip(), rs.getString(2), rs.getLong(3));
+                        s.nonce(rs.getString(1).strip(), rs.getString(2), rs.getString(3), rs.getLong(4));
                     }
                 }
             }
@@ -433,7 +529,8 @@ final class PgStore implements Persistence {
 
     // ---------------------------------------------------------------- administration, written at once
 
-    private static final String SANCTIONS = "SELECT id, uuid, kind, reason, issued_by, issued, expires, lifted, lifted_by FROM account_sanctions ";
+    private static final String SANCTION = "id, uuid, kind, reason, issued_by, issued, expires, lifted, lifted_by";
+    private static final String SANCTIONS = "SELECT " + SANCTION + " FROM account_sanctions ";
 
     private static Sanction sanction(ResultSet rs) throws SQLException {
         return new Sanction(rs.getLong(1), rs.getString(2).strip(), rs.getString(3), rs.getString(4), strip(rs.getString(5)),
@@ -451,6 +548,7 @@ final class PgStore implements Persistence {
     private synchronized <T> T transaction(Work<T> work) throws IOException {
         try {
             Connection c = connection();
+            checkOwner(c);
             T result = work.run(c);
             c.commit();
             return result;
@@ -502,7 +600,7 @@ final class PgStore implements Persistence {
     @Override
     public Sanction addSanction(Sanction s) throws IOException {
         return transaction(c -> query(c, "INSERT INTO account_sanctions (uuid, kind, reason, issued_by, issued, expires) "
-                        + "VALUES (?, ?, ?, ?, ?, NULLIF(?, 0)) RETURNING id, uuid, kind, reason, issued_by, issued, expires, lifted, lifted_by",
+                        + "VALUES (?, ?, ?, ?, ?, NULLIF(?, 0)) RETURNING " + SANCTION,
                 PgStore::sanction, s.uuid(), s.kind(), s.reason(), s.by(), s.issued(), s.expires())).get(0);
     }
 
@@ -855,6 +953,7 @@ final class PgStore implements Persistence {
 
     private Set<Long> write(Diff d, Queue q, long nextId, boolean single) throws SQLException {
         Connection c = connection();
+        checkOwner(c);
         Set<Long> refused = new HashSet<>();
         Set<String> newConvs = new HashSet<>();
         for (NewMessage m : q.inserts) {
@@ -1234,6 +1333,7 @@ final class PgStore implements Persistence {
 
     @Override
     public synchronized void close() {
+        closeGuard();
         if (db != null) {
             try {
                 db.close();

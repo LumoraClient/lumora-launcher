@@ -40,16 +40,17 @@ final class PartyService {
 
     PartyService(Hub hub) {
         this.hub = hub;
+        LimitService.Limit rate = LimitService.Limit.RATE_PARTY_CHANGES;
         hub.onUnlessMuted("party.invite", LimitService.Limit.RATE_PARTY, this::invite);
-        hub.on("party.accept", null, this::accept);
-        hub.on("party.decline", null, this::decline);
-        hub.on("party.leave", null, r -> {
+        hub.on("party.accept", rate, this::accept);
+        hub.on("party.decline", rate, this::decline);
+        hub.on("party.leave", rate, r -> {
             if (!leave(r.me())) {
                 throw new Hub.Refusal("party.none");
             }
             return null;
         });
-        hub.on("party.kick", null, this::kick);
+        hub.on("party.kick", rate, this::kick);
     }
 
     private PartyRec partyOf(String uuid) {

@@ -23,7 +23,13 @@ import java.util.Set;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
-/** Conversations: messages, read positions, muting. */
+/**
+ * Conversations: messages, read positions, muting.
+ *
+ * <p>A message becomes part of its conversation only once it is stored. Until then nobody sees it, also not with its
+ * history or as the last message: after a crash its id may be given to another message, and an id somebody has seen must
+ * never mean something else.
+ */
 final class ConversationService {
     private static final Pattern NONCE = Pattern.compile("[A-Za-z0-9_-]{1,40}");
 
@@ -44,7 +50,7 @@ final class ConversationService {
         hub.on("msg.delete", LimitService.Limit.RATE_MESSAGE_CHANGES, this::deleteMessage);
         hub.on("msg.search", LimitService.Limit.RATE_SEARCH, this::search);
         hub.on("msg.history", LimitService.Limit.RATE_HISTORY, this::history);
-        hub.on("msg.read", null, this::read);
+        hub.on("msg.read", LimitService.Limit.RATE_READ, this::read);
     }
 
     // ------------------------------------------------------------------ access
@@ -102,7 +108,7 @@ final class ConversationService {
         } else if (!canRead(me, conv)) {
             throw new Hub.Refusal("conv.not_found");
         }
-        Long dup = nonce.isEmpty() ? null : state.nonces.getOrDefault(me, new LinkedHashMap<>()).get(nonce);
+        Long dup = nonce.isEmpty() ? null : state.byNonce(me, conv, nonce);
         if (dup != null) {
             // repeated after a reconnect: confirm the stored message again
             hub.whenStored(dup, () -> {
@@ -119,39 +125,50 @@ final class ConversationService {
         hub.limits.take(me, LimitService.Limit.RATE_MESSAGES);
         String text = textArg(r.body());
         ChatMessage m = new ChatMessage(state.nextMessageId++, conv, me, text, System.currentTimeMillis());
-        ArrayDeque<ChatMessage> q = state.messages.computeIfAbsent(conv, k -> new ArrayDeque<>());
+        try {
+            hub.store.append(m, nonce.isEmpty() ? null : nonce);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e); // nothing was sent, the client may try again
+        }
+        if (!nonce.isEmpty()) {
+            state.nonce(me, conv, nonce, m.id);
+        }
+        hub.whenStored(m.id, () -> {
+            stored(m, nonce);
+            ok(c, rid);
+        }, () -> {
+            state.forgetNonce(me, conv, nonce);
+            c.conn.send(Hub.error(rid, new Hub.Refusal("server.internal")));
+        });
+        return Hub.ANSWERED;
+    }
+
+    /** Adds a stored message to its conversation and delivers it. */
+    private void stored(ChatMessage m, String nonce) {
+        List<String> with = participants(m.conv);
+        if (!state.users.containsKey(m.sender) || with.isEmpty() || Conv.isDm(m.conv) && !state.users.keySet().containsAll(with)) {
+            return; // the group or an account was deleted meanwhile, and the message with it
+        }
+        ArrayDeque<ChatMessage> q = state.messages.computeIfAbsent(m.conv, k -> new ArrayDeque<>());
         q.addLast(m);
         while (q.size() > Rules.HISTORY_KEPT) {
             q.removeFirst();
         }
-        try {
-            hub.store.append(m, nonce.isEmpty() ? null : nonce);
-        } catch (IOException e) {
-            q.remove(m);
-            throw new UncheckedIOException(e); // nothing was sent, the client may try again
+        if (canRead(m.sender, m.conv)) { // may have left the group meanwhile
+            state.read(m.sender, m.conv, m.id);
         }
-        if (!nonce.isEmpty()) {
-            state.nonce(me, nonce, m.id);
-        }
-        state.read(me, conv, m.id);
-        Map<String, Long> shown = shownReads.get(me);
+        Map<String, Long> shown = shownReads.get(m.sender);
         if (shown != null) {
-            shown.remove(conv); // whoever writes shows that they read
+            shown.remove(m.conv); // whoever writes shows that they read
         }
-        hub.whenStored(m.id, () -> {
-            deliver(m, nonce);
-            ok(c, rid);
-        }, () -> {
-            ArrayDeque<ChatMessage> all = state.messages.get(conv);
-            if (all != null) {
-                all.remove(m);
+        String withNonce = Js.op("msg").put("message", m.json()).put("nonce", nonce.isEmpty() ? null : nonce).toString();
+        String plain = Js.op("msg").put("message", m.json()).toString();
+        for (String p : with) {
+            if (m.at >= readableSince(p, m.conv)) { // may have joined meanwhile
+                hub.sendTo(p, p.equals(m.sender) ? withNonce : plain);
+                send(p, m.conv);
             }
-            if (!nonce.isEmpty()) {
-                state.nonces.getOrDefault(me, new LinkedHashMap<>()).remove(nonce);
-            }
-            c.conn.send(Hub.error(rid, new Hub.Refusal("server.internal")));
-        });
-        return Hub.ANSWERED;
+        }
     }
 
     private static void ok(Hub.Client c, long rid) {
@@ -169,19 +186,6 @@ final class ConversationService {
             throw new Hub.Refusal("msg.too_long", hub.limits.text(LimitService.Limit.MESSAGE_LENGTH)); // never cut unnoticed
         }
         return text;
-    }
-
-    /** A stored message to everybody in the conversation. */
-    private void deliver(ChatMessage m, String nonce) {
-        if (!state.users.containsKey(m.sender)) {
-            return; // the account was deleted meanwhile
-        }
-        String withNonce = Js.op("msg").put("message", m.json()).put("nonce", nonce.isEmpty() ? null : nonce).toString();
-        String plain = Js.op("msg").put("message", m.json()).toString();
-        for (String p : participants(m.conv)) {
-            hub.sendTo(p, p.equals(m.sender) ? withNonce : plain);
-            send(p, m.conv);
-        }
     }
 
     private Js.Obj edit(Hub.Request r) {

@@ -241,6 +241,7 @@ public final class Main {
 
     /** Copies a file data directory (state.json, messages/) into an empty database; refuses a database with data. */
     static void importInto(PgStore pg, Path dir) throws IOException {
+        pg.claim();
         if (!pg.empty()) {
             Log.info("Import skipped: the database already holds players");
             return;

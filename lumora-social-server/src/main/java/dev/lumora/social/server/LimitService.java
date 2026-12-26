@@ -33,6 +33,8 @@ final class LimitService {
         GROUP_ROLES("groups.roles.max", 12, 2, 50),
         PARTY("party.max", 8, 2, 50),
         CONNECTIONS("connections.max", 6, 2, 16),
+        /** Shared status lines of one connection: one for each addon that has one. */
+        STATUS_KEYS("status.keys.max", 32, 1, 200),
 
         RATE_MESSAGES("rate.messages", 12, 1, 1000, 10_000, "rate.messages"),
         RATE_MESSAGE_CHANGES("rate.messages.changes", 20, 1, 600, MINUTE, "rate.changes"),
@@ -45,6 +47,10 @@ final class LimitService {
         RATE_GROUPS("rate.groups.new", 5, 1, 200, 10 * MINUTE, "rate.groups"),
         RATE_GROUP_CHANGES("rate.groups.changes", 60, 1, 600, MINUTE, "rate.changes"),
         RATE_PARTY("rate.party.invites", 20, 1, 600, MINUTE, "rate.party"),
+        RATE_PARTY_CHANGES("rate.party.changes", 60, 10, 600, MINUTE, "rate.changes"),
+        // clients send these by themselves, for everything that is read or played: only what no player does is too much
+        RATE_PRESENCE("rate.presence", 120, 30, 1200, MINUTE, "rate.changes"),
+        RATE_READ("rate.messages.read", 600, 60, 1200, MINUTE, "rate.changes"),
         RATE_SETTINGS("rate.settings", 30, 1, 600, MINUTE, "rate.changes"),
         RATE_STATUS("rate.status.changes", 30, 1, 600, MINUTE, "rate.changes"),
         RATE_STATUS_QUERIES("rate.status.queries", 120, 10, 1200, MINUTE, "rate.queries"),

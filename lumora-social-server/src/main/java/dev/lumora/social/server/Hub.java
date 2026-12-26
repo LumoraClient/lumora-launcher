@@ -86,6 +86,12 @@ final class Hub implements WsServer.Handler {
     /** What this server offers beyond the first version of the protocol ({@code welcome.caps}). */
     private static final List<String> CAPS = List.of("account");
 
+    /**
+     * Clients send these by themselves and without a request id. They would show the player an error nobody understands, so
+     * a refusal without an id stays silent.
+     */
+    private static final Set<String> SILENT = Set.of("presence", "msg.read", "status.set");
+
     private static final SecureRandom RANDOM = new SecureRandom();
     /** Messages per user in 10 seconds unless the settings say otherwise (raised by tests that page through history). */
     static int messageBurst = 12;
@@ -333,6 +339,10 @@ final class Hub implements WsServer.Handler {
             compareAll = true;
         }
         persist();
+        synchronized (this) {
+            writeAll = state.changes != written; // what was stored may have moved read marks
+        }
+        persist();
         store.close();
     }
 
@@ -417,7 +427,9 @@ final class Hub implements WsServer.Handler {
                     }
                 }
             } catch (Refusal r) {
-                conn.send(error(rid, r));
+                if (rid >= 0 || !SILENT.contains(op)) {
+                    conn.send(error(rid, r));
+                }
             } catch (RuntimeException e) {
                 Log.warn("Request " + op + " of " + profile.name + " failed: " + e);
                 conn.send(error(rid, new Refusal("server.internal")));

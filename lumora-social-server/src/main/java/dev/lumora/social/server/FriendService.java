@@ -29,7 +29,7 @@ final class FriendService {
         hub.on("friend.decline", LimitService.Limit.RATE_CHANGES, this::decline);
         hub.on("friend.remove", LimitService.Limit.RATE_CHANGES, this::remove);
         hub.on("block", LimitService.Limit.RATE_BLOCKS, this::block);
-        hub.on("unblock", null, this::unblock);
+        hub.on("unblock", LimitService.Limit.RATE_CHANGES, this::unblock);
         hub.on("player.card", LimitService.Limit.RATE_CARDS, this::card);
     }
 

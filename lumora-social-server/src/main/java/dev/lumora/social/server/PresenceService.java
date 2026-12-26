@@ -12,7 +12,7 @@ final class PresenceService {
 
     PresenceService(Hub hub) {
         this.hub = hub;
-        hub.on("presence", null, this::set);
+        hub.on("presence", LimitService.Limit.RATE_PRESENCE, this::set);
         hub.on("status.set", LimitService.Limit.RATE_STATUS, this::setStatus);
         hub.on("status.get", LimitService.Limit.RATE_STATUS_QUERIES, this::statuses);
     }
@@ -81,6 +81,10 @@ final class PresenceService {
             r.client().statuses.remove(key);
         } else {
             hub.accounts.checkMuted(r.me());
+            if (!r.client().statuses.containsKey(key)
+                    && r.client().statuses.size() >= hub.limits.get(LimitService.Limit.STATUS_KEYS)) {
+                throw new Hub.Refusal("status.too_many", hub.limits.text(LimitService.Limit.STATUS_KEYS));
+            }
             r.client().statuses.put(key, new String[]{text, scope});
         }
         return null;

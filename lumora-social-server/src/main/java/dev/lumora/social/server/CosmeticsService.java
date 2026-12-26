@@ -1,0 +1,178 @@
+package dev.lumora.social.server;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import dev.lumora.social.Js;
+import dev.lumora.social.Rules;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+/** What players see of each other in the game: cosmetics, emotes and the Lumora badge. Nothing of it is stored. */
+final class CosmeticsService {
+    private final Hub hub;
+    /** Game sessions that watch a player (player UUID to sessions), told when the player's loadout or badge changes. */
+    private final Map<String, Set<Hub.Client>> watchers = new HashMap<>();
+
+    CosmeticsService(Hub hub) {
+        this.hub = hub;
+        hub.on("cosmetics.set", LimitService.Limit.RATE_COSMETICS, this::set);
+        hub.on("cosmetics.watch", LimitService.Limit.RATE_COSMETICS_QUERIES, this::watch);
+        hub.on("lumora.who", LimitService.Limit.RATE_BADGE_QUERIES, this::who);
+        hub.on("emote.play", LimitService.Limit.RATE_EMOTES, r -> {
+            String id = Rules.cosmeticId(Js.str(r.body(), "id", null));
+            if (id == null) {
+                throw new Hub.Refusal("emote.invalid");
+            }
+            return emote(r, id);
+        });
+        hub.on("emote.stop", LimitService.Limit.RATE_EMOTES, r -> emote(r, ""));
+    }
+
+    /** The cosmetics this game session wears; only kept while connected. */
+    private Js.Obj set(Hub.Request r) {
+        Hub.Client c = r.client();
+        JsonArray loadout = Rules.cosmetics(r.body().get("loadout"));
+        String scope = Rules.statusScope(Js.str(r.body(), "scope", "all"));
+        JsonArray before = c.cosmetics;
+        String beforeScope = c.cosmeticsScope;
+        c.cosmeticsScope = scope;
+        c.cosmetics = loadout.size() == 0 || scope.equals("none") ? null : loadout;
+        if (!hub.privacy.invisible(r.me()) && (!Objects.equals(before, c.cosmetics) || !beforeScope.equals(scope))) {
+            changed(r.me());
+        }
+        return null;
+    }
+
+    /** The players near this session in the game: their loadouts now, changes later as "cosmetics". */
+    private Js.Obj watch(Hub.Request r) {
+        Hub.Client c = r.client();
+        Set<String> next = Hub.uuidList(r.body(), "uuids", Rules.COSMETICS_WATCH_MAX);
+        next.remove(r.me());
+        for (String old : c.watching) {
+            if (!next.contains(old)) {
+                unwatch(old, c);
+            }
+        }
+        JsonObject found = new JsonObject();
+        JsonArray lumora = new JsonArray();
+        for (String u : next) {
+            watchers.computeIfAbsent(u, k -> new HashSet<>()).add(c);
+            JsonArray l = visible(r.me(), u);
+            if (l != null) {
+                found.add(u, l);
+            }
+            if (recognized(r.me(), u)) {
+                lumora.add(u);
+            }
+        }
+        c.watching = next;
+        return r.ok().put("loadouts", found).put("lumora", lumora).put("ranks", ranksOf(lumora));
+    }
+
+    private void unwatch(String player, Hub.Client c) {
+        Set<Hub.Client> set = watchers.get(player);
+        if (set != null) {
+            set.remove(c);
+            if (set.isEmpty()) {
+                watchers.remove(player);
+            }
+        }
+    }
+
+    /** The session is over; whether it wore cosmetics. */
+    boolean end(Hub.Client c) {
+        for (String w : c.watching) {
+            unwatch(w, c);
+        }
+        c.watching.clear();
+        boolean had = c.cosmetics != null;
+        c.cosmetics = null;
+        return had;
+    }
+
+    /** The loadout {@code viewer} may see of {@code player} (its game session), null if none. */
+    private JsonArray visible(String viewer, String player) {
+        for (Hub.Client s : hub.sessions(player)) {
+            if (s.cosmetics != null && hub.privacy.seesShared(viewer, player, s.cosmeticsScope)) {
+                return s.cosmetics;
+            }
+        }
+        return null;
+    }
+
+    /** Tells every session watching {@code player} what it now sees of the player's cosmetics. */
+    void changed(String player) {
+        for (Hub.Client w : List.copyOf(watchers.getOrDefault(player, Set.of()))) {
+            if (w.profile == null) {
+                continue;
+            }
+            JsonArray l = visible(w.profile.uuid, player);
+            w.conn.send(Js.op("cosmetics").put("uuid", player).put("loadout", l == null ? new JsonArray() : l).toString());
+        }
+    }
+
+    // ------------------------------------------------------------------ badge
+
+    /**
+     * Whether {@code viewer} sees the Lumora badge at {@code player}, who has to be in the game with Lumora right now.
+     * Only the yes/no and the Lumora rank leave the server.
+     */
+    private boolean recognized(String viewer, String player) {
+        return hub.privacy.seesBadge(viewer, player) && hub.sessions(player).stream().anyMatch(Hub.Client::game);
+    }
+
+    /** Which of these players (the tab list) play with Lumora and show the badge; one-shot, no updates. */
+    private Js.Obj who(Hub.Request r) {
+        JsonArray lumora = new JsonArray();
+        for (String u : Hub.uuidList(r.body(), "uuids", Rules.LUMORA_LOOKUP_MAX)) {
+            if (recognized(r.me(), u)) {
+                lumora.add(u);
+            }
+        }
+        return r.ok().put("lumora", lumora).put("ranks", ranksOf(lumora));
+    }
+
+    /** The ranks of the players in a badge answer (only those who have one). */
+    private JsonObject ranksOf(JsonArray lumora) {
+        Js.Obj o = Js.obj();
+        for (JsonElement e : lumora) {
+            o.put(e.getAsString(), hub.accounts.rankId(e.getAsString()));
+        }
+        return o.json();
+    }
+
+    /** Tells every session watching {@code player} whether it now sees the player's Lumora badge. */
+    void badgeChanged(String player) {
+        for (Hub.Client w : List.copyOf(watchers.getOrDefault(player, Set.of()))) {
+            if (w.profile != null) {
+                boolean lumora = recognized(w.profile.uuid, player);
+                w.conn.send(Js.op("recognized").put("uuid", player).put("lumora", lumora)
+                        .put("rank", lumora ? hub.accounts.rankId(player) : null).toString());
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ emotes
+
+    /** An emote ("" ends it) to the players near the sender who may see it, no echo. */
+    private Js.Obj emote(Hub.Request r, String id) {
+        String me = r.me();
+        String msg = Js.op("emote").put("uuid", me).put("id", id).toString();
+        for (String t : Hub.uuidList(r.body(), "targets", Rules.EMOTE_TARGETS_MAX)) {
+            if (!t.equals(me) && hub.privacy.seesShared(t, me, r.client().cosmeticsScope)) {
+                for (Hub.Client c : hub.sessions(t)) {
+                    if (c.game()) { // the launcher has no use for it
+                        c.conn.send(msg);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+}

@@ -1,0 +1,402 @@
+package dev.lumora.social.server;
+
+import com.google.gson.JsonObject;
+import dev.lumora.social.Conv;
+import dev.lumora.social.Js;
+import dev.lumora.social.Rules;
+import dev.lumora.social.model.ChatMessage;
+import dev.lumora.social.model.ConversationInfo;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
+
+/** Conversations: messages, read positions, muting. */
+final class ConversationService {
+    private static final Pattern NONCE = Pattern.compile("[A-Za-z0-9_-]{1,40}");
+
+    private final Hub hub;
+    private final State state;
+    /**
+     * Read marks others still see of a player who is reading while invisible (uuid to conversation to message id): the
+     * real ones would tell that the player is there.
+     */
+    private final Map<String, Map<String, Long>> shownReads = new HashMap<>();
+
+    ConversationService(Hub hub) {
+        this.hub = hub;
+        this.state = hub.state;
+        hub.on("conv.mute", LimitService.Limit.RATE_CHANGES, this::mute);
+        hub.on("msg.send", null, this::sendMessage); // counts what is new, not what is repeated
+        hub.on("msg.edit", LimitService.Limit.RATE_MESSAGE_CHANGES, this::edit);
+        hub.on("msg.delete", LimitService.Limit.RATE_MESSAGE_CHANGES, this::deleteMessage);
+        hub.on("msg.search", LimitService.Limit.RATE_SEARCH, this::search);
+        hub.on("msg.history", LimitService.Limit.RATE_HISTORY, this::history);
+        hub.on("msg.read", null, this::read);
+    }
+
+    // ------------------------------------------------------------------ access
+
+    private List<String> participants(String conv) {
+        if (Conv.isDm(conv)) {
+            return List.of(conv.substring(3, 35), conv.substring(36));
+        }
+        State.GroupRec g = state.groups.get(Conv.groupId(conv));
+        return g == null ? List.of() : new ArrayList<>(g.members.keySet());
+    }
+
+    private boolean canRead(String uuid, String conv) {
+        if (Conv.isDm(conv)) {
+            return Conv.involves(conv, uuid);
+        }
+        State.GroupRec g = state.groups.get(Conv.groupId(conv));
+        return g != null && g.members.containsKey(uuid);
+    }
+
+    /** Members of a group read what was written since they joined; {@code canRead} is checked before. */
+    private long readableSince(String uuid, String conv) {
+        State.GroupRec g = state.groups.get(Conv.groupId(conv));
+        State.MemberRec m = g == null ? null : g.members.get(uuid);
+        return m == null ? 0 : m.joined;
+    }
+
+    /** A conversation the player may use now: a group of theirs, or a direct one with a friend or with messages. */
+    private String convArg(Hub.Request r) {
+        String conv = Js.str(r.body(), "conv", "");
+        if (!canRead(r.me(), conv) || Conv.isDm(conv) && !state.messages.containsKey(conv)
+                && !hub.privacy.mayMessage(r.me(), Conv.other(conv, r.me()))) {
+            throw new Hub.Refusal("conv.not_found");
+        }
+        return conv;
+    }
+
+    // ------------------------------------------------------------------ messages
+
+    private Js.Obj sendMessage(Hub.Request r) {
+        Hub.Client c = r.client();
+        long rid = r.rid();
+        String me = r.me();
+        String conv = Js.str(r.body(), "conv", "");
+        String sent = Js.str(r.body(), "nonce", "");
+        String nonce = NONCE.matcher(sent).matches() ? sent : "";
+        if (Conv.isDm(conv)) {
+            String other = Conv.other(conv, me);
+            if (other == null) {
+                throw new Hub.Refusal("conv.not_found");
+            }
+            if (!hub.privacy.mayMessage(me, other)) {
+                throw new Hub.Refusal("msg.friends_only");
+            }
+        } else if (!canRead(me, conv)) {
+            throw new Hub.Refusal("conv.not_found");
+        }
+        Long dup = nonce.isEmpty() ? null : state.nonces.getOrDefault(me, new LinkedHashMap<>()).get(nonce);
+        if (dup != null) {
+            // repeated after a reconnect: confirm the stored message again
+            hub.whenStored(dup, () -> {
+                for (ChatMessage m : state.messages.getOrDefault(conv, new ArrayDeque<>())) {
+                    if (m.id == dup) {
+                        c.conn.send(Js.op("msg").put("message", m.json()).put("nonce", nonce).toString());
+                    }
+                }
+                ok(c, rid);
+            }, () -> c.conn.send(Hub.error(rid, new Hub.Refusal("server.internal"))));
+            return Hub.ANSWERED;
+        }
+        hub.limits.take(me, LimitService.Limit.RATE_MESSAGES);
+        String text = textArg(r.body());
+        ChatMessage m = new ChatMessage(state.nextMessageId++, conv, me, text, System.currentTimeMillis());
+        ArrayDeque<ChatMessage> q = state.messages.computeIfAbsent(conv, k -> new ArrayDeque<>());
+        q.addLast(m);
+        while (q.size() > Rules.HISTORY_KEPT) {
+            q.removeFirst();
+        }
+        try {
+            hub.store.append(m, nonce.isEmpty() ? null : nonce);
+        } catch (IOException e) {
+            q.remove(m);
+            throw new UncheckedIOException(e); // nothing was sent, the client may try again
+        }
+        if (!nonce.isEmpty()) {
+            state.nonce(me, nonce, m.id);
+        }
+        state.read(me, conv, m.id);
+        Map<String, Long> shown = shownReads.get(me);
+        if (shown != null) {
+            shown.remove(conv); // whoever writes shows that they read
+        }
+        hub.whenStored(m.id, () -> {
+            deliver(m, nonce);
+            ok(c, rid);
+        }, () -> {
+            ArrayDeque<ChatMessage> all = state.messages.get(conv);
+            if (all != null) {
+                all.remove(m);
+            }
+            if (!nonce.isEmpty()) {
+                state.nonces.getOrDefault(me, new LinkedHashMap<>()).remove(nonce);
+            }
+            c.conn.send(Hub.error(rid, new Hub.Refusal("server.internal")));
+        });
+        return Hub.ANSWERED;
+    }
+
+    private static void ok(Hub.Client c, long rid) {
+        if (rid >= 0) {
+            c.conn.send(Js.op("ok").put("rid", rid).toString());
+        }
+    }
+
+    private String textArg(JsonObject o) {
+        String text = Rules.clean(Js.str(o, "text", ""), Rules.MESSAGE_MAX, true);
+        if (text.isEmpty()) {
+            throw new Hub.Refusal("msg.empty");
+        }
+        return text;
+    }
+
+    /** A stored message to everybody in the conversation. */
+    private void deliver(ChatMessage m, String nonce) {
+        String withNonce = Js.op("msg").put("message", m.json()).put("nonce", nonce.isEmpty() ? null : nonce).toString();
+        String plain = Js.op("msg").put("message", m.json()).toString();
+        for (String p : participants(m.conv)) {
+            hub.sendTo(p, p.equals(m.sender) ? withNonce : plain);
+            send(p, m.conv);
+        }
+    }
+
+    private Js.Obj edit(Hub.Request r) {
+        String conv = convArg(r);
+        if (Conv.isDm(conv) && !hub.privacy.mayMessage(r.me(), Conv.other(conv, r.me()))) {
+            throw new Hub.Refusal("msg.friends_only"); // a new text is as good as a new message
+        }
+        String text = textArg(r.body());
+        return change(r, conv, old -> {
+            if (!old.sender.equals(r.me()) || old.deleted) {
+                throw new Hub.Refusal("msg.edit_own_only");
+            }
+            return old.edited(text, System.currentTimeMillis());
+        });
+    }
+
+    private Js.Obj deleteMessage(Hub.Request r) {
+        return change(r, convArg(r), old -> {
+            if (!old.sender.equals(r.me())) {
+                throw new Hub.Refusal("msg.delete_own_only");
+            }
+            return old.deleted ? old : old.removed(System.currentTimeMillis());
+        });
+    }
+
+    /** Changes a message in the kept history. Everybody who sees it hears of it once it is stored. */
+    private Js.Obj change(Hub.Request r, String conv, UnaryOperator<ChatMessage> change) {
+        ArrayDeque<ChatMessage> q = state.messages.get(conv);
+        long id = Js.num(r.body(), "id", -1);
+        ChatMessage old = q == null ? null : q.stream().filter(m -> m.id == id).findFirst().orElse(null);
+        if (old == null || old.at < readableSince(r.me(), conv)) {
+            throw new Hub.Refusal("msg.not_found");
+        }
+        ChatMessage m = change.apply(old);
+        List<ChatMessage> l = new ArrayList<>(q);
+        l.set(l.indexOf(old), m);
+        q.clear();
+        q.addAll(l);
+        try {
+            hub.store.update(m, q);
+        } catch (IOException e) {
+            Log.warn("Writing message change failed: " + e);
+        }
+        hub.changed();
+        Runnable then = () -> {
+            String msg = Js.op("msg.update").put("message", m.json()).toString();
+            for (String p : participants(conv)) {
+                if (m.at >= readableSince(p, conv)) {
+                    hub.sendTo(p, msg);
+                }
+            }
+            ok(r.client(), r.rid());
+        };
+        hub.whenStored(0, then, then);
+        return Hub.ANSWERED;
+    }
+
+    private Js.Obj search(Hub.Request r) {
+        String q = Rules.clean(Js.str(r.body(), "q", ""), 64, false).toLowerCase(Locale.ROOT);
+        if (q.length() < 2) {
+            throw new Hub.Refusal("msg.search_short");
+        }
+        String only = Js.str(r.body(), "conv", "");
+        List<ChatMessage> hits = new ArrayList<>();
+        for (Map.Entry<String, ArrayDeque<ChatMessage>> e : state.messages.entrySet()) {
+            if ((!only.isEmpty() && !only.equals(e.getKey())) || !canRead(r.me(), e.getKey())) {
+                continue;
+            }
+            long since = readableSince(r.me(), e.getKey());
+            for (ChatMessage m : e.getValue()) {
+                if (!m.deleted && m.at >= since && m.text.toLowerCase(Locale.ROOT).contains(q)) {
+                    hits.add(m);
+                }
+            }
+        }
+        hits.sort(Comparator.comparingLong((ChatMessage m) -> m.id).reversed());
+        return r.ok().put("messages", Js.array(hits.subList(0, Math.min(50, hits.size())), ChatMessage::json));
+    }
+
+    private Js.Obj history(Hub.Request r) {
+        String conv = convArg(r);
+        long since = readableSince(r.me(), conv);
+        long before = Js.num(r.body(), "before", 0);
+        int max = (int) Math.max(1, Math.min(100, Js.num(r.body(), "limit", Rules.HISTORY_PAGE)));
+        ArrayDeque<ChatMessage> page = new ArrayDeque<>();
+        boolean more = false;
+        for (Iterator<ChatMessage> it = state.messages.getOrDefault(conv, new ArrayDeque<>()).descendingIterator(); it.hasNext(); ) {
+            ChatMessage m = it.next();
+            if (before > 0 && m.id >= before) {
+                continue;
+            }
+            if (m.at < since) {
+                break;
+            }
+            if (page.size() >= max) {
+                more = true;
+                break;
+            }
+            page.addFirst(m);
+        }
+        r.client().conn.send(Js.op("history").put("conv", conv).put("messages", Js.array(new ArrayList<>(page), ChatMessage::json))
+                .put("complete", !more).toString());
+        return null;
+    }
+
+    // ------------------------------------------------------------------ read positions, muting
+
+    private Js.Obj read(Hub.Request r) {
+        String me = r.me();
+        String conv = Js.str(r.body(), "conv", "");
+        if (!canRead(me, conv)) {
+            return Hub.ANSWERED;
+        }
+        long id = Math.min(Js.num(r.body(), "id", 0), newest(conv));
+        long before = state.reads.getOrDefault(me, Map.of()).getOrDefault(conv, 0L);
+        if (id <= before) {
+            send(me, conv);
+            return Hub.ANSWERED;
+        }
+        boolean invisible = hub.privacy.invisible(me);
+        if (invisible) {
+            // others see the mark once the player is visible again
+            shownReads.computeIfAbsent(me, k -> new HashMap<>()).putIfAbsent(conv, before);
+        }
+        state.read(me, conv, id);
+        for (String p : invisible ? List.of(me) : participants(conv)) {
+            send(p, conv);
+        }
+        return Hub.ANSWERED;
+    }
+
+    private long newest(String conv) {
+        ArrayDeque<ChatMessage> q = state.messages.get(conv);
+        return q == null || q.isEmpty() ? 0 : q.peekLast().id;
+    }
+
+    /** The player is visible again: others see how far they read meanwhile. */
+    void showReads(String uuid) {
+        Map<String, Long> shown = shownReads.remove(uuid);
+        if (shown != null) {
+            for (String conv : shown.keySet()) {
+                for (String p : participants(conv)) {
+                    if (!p.equals(uuid)) {
+                        send(p, conv);
+                    }
+                }
+            }
+        }
+    }
+
+    private Js.Obj mute(Hub.Request r) {
+        String conv = convArg(r);
+        state.mute(r.me(), conv, Js.bool(r.body(), "muted", false));
+        send(r.me(), conv);
+        return null;
+    }
+
+    /** New members only count messages after joining as unread. */
+    void joined(String uuid, String conv) {
+        state.read(uuid, conv, newest(conv));
+    }
+
+    /** Deletes a conversation with everything in it. */
+    void delete(String conv) {
+        state.forget(conv);
+        shownReads.values().forEach(m -> m.remove(conv));
+        try {
+            hub.store.deleteConversation(conv);
+        } catch (IOException e) {
+            Log.warn("Deleting a conversation failed: " + e);
+        }
+        hub.changed();
+    }
+
+    // ------------------------------------------------------------------ views
+
+    ConversationInfo info(String uuid, String conv) {
+        ArrayDeque<ChatMessage> q = state.messages.get(conv);
+        long lastRead = state.reads.getOrDefault(uuid, Map.of()).getOrDefault(conv, 0L);
+        int unread = 0;
+        ChatMessage last = null;
+        if (q != null) {
+            long since = readableSince(uuid, conv);
+            for (Iterator<ChatMessage> it = q.descendingIterator(); it.hasNext(); ) {
+                ChatMessage m = it.next();
+                if (m.at < since || last != null && m.id <= lastRead) {
+                    break;
+                }
+                if (last == null) {
+                    last = m;
+                }
+                if (m.id > lastRead && !m.sender.equals(uuid)) {
+                    unread++;
+                }
+            }
+        }
+        long others = 0;
+        for (String p : participants(conv)) {
+            if (!p.equals(uuid)) {
+                Long shown = shownReads.getOrDefault(p, Map.of()).get(conv);
+                others = Math.max(others, shown != null ? shown : state.reads.getOrDefault(p, Map.of()).getOrDefault(conv, 0L));
+            }
+        }
+        boolean muted = state.muted.getOrDefault(uuid, Set.of()).contains(conv);
+        return new ConversationInfo(conv, unread, lastRead, others, last, muted);
+    }
+
+    /** The direct conversations of a player: those with messages and those with friends. */
+    void welcome(String uuid, List<ConversationInfo> convs) {
+        for (String conv : state.messages.keySet()) {
+            if (Conv.isDm(conv) && Conv.involves(conv, uuid)) {
+                convs.add(info(uuid, conv));
+            }
+        }
+        for (String f : hub.friends.of(uuid)) {
+            String conv = Conv.dm(uuid, f);
+            if (!state.messages.containsKey(conv)) {
+                convs.add(info(uuid, conv));
+            }
+        }
+    }
+
+    void send(String uuid, String conv) {
+        hub.sendTo(uuid, Js.op("conv").put("info", info(uuid, conv).json()).toString());
+    }
+}

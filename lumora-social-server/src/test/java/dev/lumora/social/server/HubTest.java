@@ -201,15 +201,19 @@ class HubTest {
     /** Every code in the sources has its text, and there is no text without a use. */
     @Test
     void everyCodeHasAText() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/dev/lumora/social/server/Hub.java"));
+        StringBuilder all = new StringBuilder();
+        try (Stream<Path> files = Files.list(Path.of("src/main/java/dev/lumora/social/server"))) {
+            for (Path p : files.filter(p -> p.toString().endsWith(".java")).sorted().toList()) {
+                all.append(Files.readString(p));
+            }
+        }
+        // operations of the protocol and the keys of the limits are no texts
+        String source = all.toString().replaceAll("(?:\\.on|\\bop|\\b[A-Z_]+)\\(\"[a-z_.]+\"", "(");
         Set<String> used = new java.util.TreeSet<>();
-        Matcher m = Pattern.compile("\"((?:account|block|conv|emote|friend|group|login|msg|party|player|rate|request|server|settings|status)"
-                + "\\.[a-z_.]+)\"(?! ->|, \")").matcher(source);
+        Matcher m = Pattern.compile("\"((?:account|block|conv|emote|friend|group|limits|login|msg|party|player|rate|request|sanction|server"
+                + "|settings|status)\\.[a-z_.]+)\"").matcher(source);
         while (m.find()) {
             used.add(m.group(1));
-        }
-        for (String code : List.of("emote.stop", "msg.update", "party.invites", "group.removed")) {
-            used.remove(code); // operations of the protocol, not texts
         }
         assertEquals(List.of(), used.stream().filter(c -> !Texts.has(c)).toList());
         assertTrue(used.size() > 60, "found only " + used.size());
